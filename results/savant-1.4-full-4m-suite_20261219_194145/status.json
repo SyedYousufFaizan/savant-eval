@@ -1,0 +1,9 @@
+{
+  "run_id": "savant-1.4-full-4m-suite_20261219_194145",
+  "provider": "subq",
+  "model": "subq-savant-1.4",
+  "status": "done",
+  "planned_cases": 9,
+  "current_case": null,
+  "est_cost_usd": 1.5142
+}

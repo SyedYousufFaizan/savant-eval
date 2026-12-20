@@ -1,0 +1,732 @@
+=== ARXIV PAPER: 2612.05460v2 | 2026-12-03 | Solving One Problem with Another: Linear-Cost Diffusion for Long-Context Language Modeling ===
+Preprint
+SOLVING ONE PROBLEM WITH ANOTHER:
+LINEAR-COST DIFFUSION FOR LONG-CONTEXT
+LANGUAGE MODELING
+Jiaquan Zhang1,3,∗,† Yunbo Long2,∗,† Pengze Li1 Zihang Zeng1,3 Xi Chen1,†
+1Artificial Intelligence Innovation and Incubation Institute, Fudan University
+2Department of Engineering, University of Cambridge
+3Shanghai Innovation Institute
+ABSTRACT
+Long-context generation must integrate distant evidence while controlling the cost
+of repeated token prediction. We present LaLanD (Linear Attention Language
+Diffusion), which combines absorbing-mask diffusion with bidirectional RWKV-7
+recurrence. Each round predicts unresolved tokens from the observed context
+and previously revealed answer tokens. Independently parameterized forward and
+reverse RWKV-7 streams are combined by a token- and feature-dependent gate.
+Noise-level modulation conditions the fused representation on the denoising stage.
+This design integrates visible evidence from both directions within each pass, while
+the evolving answer canvas supplies updated conditioning across rounds. LaLanD
+at the 1.3B configuration scale, trained from scratch on 120B DCLM tokens,
+achieves lower masked-diffusion perplexity estimates on five of seven test corpora
+than published full-attention MDLM and DiffuMamba results at the same DCLM
+token budget. Its six-task zero-shot mean is the highest in the evaluated panel at
+40.11%, compared with 39.55% for the 2.74B DiffuMamba configuration. LaLanD
+also leads this configuration on 14 of 16 LongBench-derived tasks, including
+all seven reading tasks, with a macro mean of 6.65 versus 5.07. It preserves a
+64K-to-1K relative perplexity of 0.901 versus 21.720. With fixed-size recurrent
+states, its K full-canvas denoising rounds require O(K(H + N)) sequence-mixing
+operations.
+1 INTRODUCTION
+Long-context language modeling requires a model to combine evidence across distant positions. In
+document reading, summarization, and code completion, the information needed for a prediction can
+be distributed throughout the input (Bai et al., 2024). Masked diffusion adds a further requirement:
+as tokens are revealed, the model must use the changing context to predict the positions that remain
+unresolved. This makes both the propagation of contextual information and its integration at each
+masked position central to the denoiser’s design.
+Recurrent sequence models and masked diffusion address complementary aspects of this problem.
+Linear-attention and recurrent architectures propagate information through compact states with linear
+sequence-mixing cost (Katharopoulos et al., 2020; Yang et al., 2024; Peng et al., 2025). Their
+standard autoregressive decoders generate tokens in a fixed left-to-right order. Masked diffusion
+instead predicts unresolved positions in parallel, using visible tokens on either side, and progressively
+reveals an answer canvas (Austin et al., 2021; Sahoo et al., 2024; Nie et al., 2025). Dense attention
+provides this bidirectional access at quadratic mixing cost per full-canvas pass. Combining recurrence
+with diffusion therefore raises an architectural question: how should recurrent memory preserve and
+transform distant evidence while supporting bidirectional prediction at every denoising round?
+Recent recurrent diffusion models offer different answers. DiffuMamba uses bidirectional Mamba-2
+streams with additive fusion (Singh et al., 2026), while B3D-RWKV adapts pretrained causal RWKV
+∗Equal contribution.
+†Corresponding authors.
+1
+arXiv:2612.05460v2  [cs.CL]  9 Dec 2026
+
+Preprint
+RWKV-7 D3PM LaLanD: recurrent masked diffusion
+linear recurrence, one token per step discrete diffusion, parallel prediction full-canvas refinement with linear-cost recurrence
+Next token
+LN → head
+L ×
+ReLU² FFN
+Causal Time Mix
+Embedding
+Visible prefix
+[M] [M] [M] [M]t = T
+[M] a [M] ct
+b a [M] ct − 1
+b a d ct = 0
+denoiser qθ
+denoiser qθ
+denoiser qθ
+forward
+corruption
+token → [M]
+absorbing-mask example; any denoiser
+Full-canvas absorbing-mask diffusion over [x ; u]
+Round 1
+Sample and reveal
+LN → head
+L ×
+ReLU² FFN
+Bi-Time Mix
+Embedding
+x [M] [M] [M]
+Round K
+Sample and reveal
+LN → head
+L ×
+ReLU² FFN
+Bi-Time Mix
+Embedding
+x a [M] c
+…
+same weights, fresh recurrent state each round; O(K(H+N)) mixing
+Figure 1: From causal recurrence to LaLanD. Left: RWKV-7 predicts tokens causally. Middle:
+absorbing-state discrete diffusion (Austin et al., 2021) corrupts tokens and learns a reverse clean-token
+denoiser. Right: LaLanD uses bidirectional RWKV-7 over [x; u] to predict masked positions in
+parallel and sample and reveal tokens for the next round. Here x is the observed context, u the
+answer canvas, K the number of rounds, and [M] denotes [MASK]. Orange highlights the architectural
+changes.
+through a triplet-block layout for blockwise denoising (Lin et al., 2026). Our design focuses on two
+connected choices: how existing memory is updated within each pass, and how the two directional
+representations are combined. The first determines how information is retained and transformed
+as new context arrives. The second determines how each unresolved position uses preceding and
+succeeding evidence as the answer is progressively revealed.
+We introduce LaLanD, Linear Attention Language Diffusion (Figure 1), a full-canvas masked diffusion
+model built on bidirectional RWKV-7. At the memory level, LaLanD uses RWKV-7’s generalized
+delta-rule recurrence, which combines channel-dependent decay with an input-dependent rank-one
+correction to the existing matrix-valued state (Peng et al., 2025). This permits selective transforma-
+tions of stored information along feature directions. In Mamba-2’s SSD recurrence, existing memory
+instead propagates through an input-dependent scalar retention coefficient within each head (Dao &
+Gu, 2024). These state transitions provide distinct ways to process context at linear mixing cost.
+LaLanD learns separate forward and reverse RWKV-7 streams and combines their aligned outputs
+through a gate for each token and feature dimension. The gate makes the relative contribution of the
+two directions depend on the current representation. Noise-level modulation conditions the fused
+representation on the denoising stage. Each round processes the context and partially revealed answer,
+then samples and reveals tokens to provide evidence for the next round. The recurrent states are
+recomputed in each pass; the visible token canvas carries information between rounds. For context
+length H, answer length N, and K rounds, sequence mixing costs O(K(H + N)) at fixed model
+dimensions. Recurrent state size is independent of sequence length, while the canvas and token
+representations scale with the processed length.
+We evaluate the design through from-scratch DCLM pretraining at nominal scales of 0.24B and 1.3B,
+using 25B and 120B tokens, respectively (Li et al., 2024). The published MDLM and DiffuMamba
+references use aligned corpora, tokenization, training context lengths, and token budgets. At 1.3B,
+LaLanD achieves lower masked-diffusion perplexity estimates than both references on five of seven
+corpora, including 48.17 versus 99.04 for DiffuMamba on PTB (Table 1). The component study
+compares bidirectional recurrence and noise modulation (Table 5); fusion sensitivity is reported
+in Appendix B. The six-task zero-shot QA mean is the highest in the evaluated panel at 40.11%,
+compared with 39.55% for the 2.74B DiffuMamba configuration (Table 2).
+2
+
+Preprint
+The long-context evaluations examine document understanding and length extrapolation separately.
+Across the full 16-task LongBench-derived panel, LaLanD exceeds the 2.74B DiffuMamba config-
+uration on 14 tasks, including all seven reading tasks, and achieves a macro mean of 6.65 versus
+5.07 (Table 3). In packed-text evaluation, LaLanD trained with 1K-token windows attains a mean
+64K-to-1K perplexity ratio of 0.901, compared with 21.720 for the 2.74B DiffuMamba configuration
+(Table 4). Contributions are shown below:
+• Bidirectional recurrent memory for masked diffusion. We develop a full-canvas denoiser
+with independently learned forward and reverse RWKV-7 streams, using generalized delta-
+rule memory updates to propagate contextual evidence at linear sequence-mixing cost.
+• Content-adaptive directional fusion. We introduce token- and feature-dependent gating
+between aligned directional representations and integrate it with diffusion noise modulation,
+allowing the denoiser to adjust how it combines evidence from both sides of each unresolved
+position.
+• Improved text modeling and long-context performance. LaLanD at the 1.3B configu-
+ration scale improves perplexity estimates over both published references on five of seven
+corpora and exceeds the 2.74B DiffuMamba configuration on 14 of 16 document tasks, with
+stable packed-text modeling from 1K to 64K.
+2 RELATED WORK
+Discrete diffusion language models. D3PM formulates diffusion over categorical states using
+structured transition matrices, including an absorbing mask state (Austin et al., 2021). SEDD learns
+ratios of discrete data probabilities through score-entropy training (Lou et al., 2024). MDLM develops
+masked diffusion with a simplified denoising objective and a clean-token parameterization (Sahoo
+et al., 2024); LLaDA scales masked-token prediction to large language models (Nie et al., 2025).
+MDLM and LLaDA use dense-attention denoisers.
+Linear attention and state-space language models. Linear Transformers replace pairwise soft-
+max attention with feature-map products whose sufficient statistics admit recurrent accumulation
+(Katharopoulos et al., 2020). Gated linear attention makes memory retention input-dependent (Yang
+et al., 2024); RWKV develops recurrent token mixing, with RWKV-7 using generalized delta-rule
+state updates (Peng et al., 2023; 2025). In the state-space family, S4 models long-range sequences
+through structured dynamical systems (Gu et al., 2022). Mamba introduces input-dependent selective
+state updates, and Mamba-2 connects structured state-space computation with attention through
+state-space duality (Gu & Dao, 2024; Dao & Gu, 2024).
+Combining linear sequence models with diffusion. DiffuMamba uses bidirectional Mamba
+denoisers for masked language modeling (Singh et al., 2026). Triplet-Block Diffusion RWKV
+combines RWKV recurrence with parallel bidirectional discrete diffusion (Lin et al., 2026). Linear-
+attention retrofits instead preserve softmax attention within an active denoising block while linearizing
+attention over preceding blocks (Kim et al., 2026).
+Decoding schedules and error analysis. Beyond the choice of backbone, the reveal schedule
+determines which predictions become evidence for later rounds. Progressive Refinement Regulation
+learns a token-wise temperature controller from evolving denoising trajectories (Wan et al., 2026).
+Factorization-error analysis separates dependence lost through parallel sampling from errors in
+learned conditionals (Lavenant & Zanella, 2025).
+3 METHOD
+LaLanD combines absorbing-mask diffusion with a bidirectional RWKV-7 denoiser. Each round
+predicts unresolved tokens from the observed context and the partially revealed answer. We describe
+the conditional prediction objective, the recurrent architecture, and the training and generation
+procedures below.
+3
+
+Preprint
+(a) Bi-RWKV-7 denoiser (b) Full-canvas diffusion
+L ×
+Embedding
+LayerNorm
+LayerNorm
+Bi-Time Mix
+Noise modulation
+LayerNorm
+ReLU² FFN
+LayerNorm
+Vocabulary head
+Masked-token CE
+[x ; u]
+Noise level
+σ(t) Fourier embedding
+γℓ(t), βℓ(t)
+Bi-Time Mix
+Sigmoid fusion
+Forward
+Time Mix
+Reverse
+Time Mix
+sigm
+Align back
+Reverse
+Normalized stream
+Round 1
+Sample and reveal
+Head + softmax
+LayerNorm
+L ×
+ReLU² FFN
+Noise modulation
+Bi-Time Mix
+Embedding
+[x ; [M] [M]]
+Round K
+Sample and reveal
+Head + softmax
+LayerNorm
+L ×
+ReLU² FFN
+Noise modulation
+Bi-Time Mix
+Embedding
+[x ; a [M]]
+…
+y
+Figure 2: LaLanD denoiser and full-canvas diffusion. (a) Learned sigmoid fusion combines
+forward and reverse RWKV-7 Time Mix streams after realigning the reverse output. Noise-level
+features from σ(t) modulate the fused residual stream before the shared FFN. The clean-token head
+supplies the masked-token training objective. (b) Each round revisits the full canvas, samples and
+reveals tokens, and supplies them as conditioning for subsequent rounds. Dashed arrows show the
+expanded mixer view and the noise-conditioning path. FFN and CE denote feed-forward network
+and cross-entropy; [M] denotes [MASK].
+3.1 CONDITIONAL TOKEN DIFFUSION
+We use bold symbols for token sequences, vectors, and matrices. Let H and N be the context and
+answer lengths, and let V be the clean output vocabulary. Write x = (x1, . . . , xH) for the observed
+context and y = (y1, . . . , yN) ∈ VN for the target answer. An answer canvas u ∈ (V ∪ {[MASK]})N
+contains a visible token or a mask at each position. For a cutoff 0 < ϵ < 1, define the masking
+probability ρ(t) = (1− ϵ)t and noise coordinate σ(t) = − log(1− ρ(t)), with t ∈ [0, 1]. Given mask
+indicators m ∈ {0, 1}N , the corrupted canvas and clean-token predictions are
+ui =
+{︃[MASK], mi = 1,
+yi, mi = 0, qi θ(v | x, u, t) = softmax(fθ([x; u], σ(t))H+i)v . (1)
+Here fθ produces vocabulary logits at each of the S = H + N positions, the semicolon denotes
+sequence concatenation, and the softmax is normalized over v ∈ V, excluding mask and unused
+padding IDs. Independent indicators mi ∼ Bernoulli(ρ(t)) give the absorbing corruption qt(ui |
+yi) = (1 − ρ(t))1[ui = yi] + ρ(t)1[ui = [MASK]] (Austin et al., 2021; Sahoo et al., 2024). During
+conditional generation the context remains observed, while the answer canvas is initialized with
+masks.
+For a fixed corrupted canvas z = [x; u], noise level t, and masked position i, let Yi be the random
+clean token and Pi(· | z) its true conditional distribution. Suppressing the fixed time argument, the
+population cross-entropy satisfies
+E[− log qi θ(Yi | z) | z] = H(Pi(· | z)) + KL (︁ Pi(· | z)∥qi θ(· | z) )︁ , (2)
+where H denotes entropy and KL denotes Kullback–Leibler divergence. This objective targets the
+clean-token conditional distribution and permits different sequence mixers.
+A Transformer denoiser computes dense attention softmax(QK⊤/√dk)V, where Q, K ∈ RS×dk
+contain query and key vectors and V ∈ RS×dv contains values (Sahoo et al., 2024; Nie et al., 2025).
+4
+
+Preprint
+For a feature map ϕ : Rdk → Rr with nonnegative inner products, replacing the exponential kernel
+by ϕ(qi)⊤ϕ(kj) yields, whenever the row sum is positive,
+o⊤ i = ϕ(qi)⊤C ϕ(qi)⊤c , C = ∑︂ j ϕ(kj)v⊤ j , c = ∑︂ j ϕ(kj). (3)
+Here qi, kj, and vj are column vectors, and oi ∈ Rdv is the output at position i. The accumulator
+C ∈ Rr×dv aggregates key–value features and c ∈ Rr normalizes the weights. Associativity removes
+the pairwise attention matrix (Katharopoulos et al., 2020). In a causal scan these quantities are prefix
+accumulators; a reverse scan provides access to the opposite direction. Equation (3) is exact for the
+chosen feature kernel. LaLanD uses RWKV-7’s learned, gated state recurrence to implement its
+linear-cost sequence mixer.
+3.2 BIDIRECTIONAL RECURRENT DENOISING
+The network embeds [x; u], applies L bidirectional RWKV-7 blocks of width d, and projects the final
+normalized features to vocabulary logits. Let Hℓ ∈ Rd×S contain the input features of block ℓ, with
+positions as columns, and define Zℓ = LNℓ(Hℓ). The operator R reverses the sequence columns.
+Forward and reverse Time Mix modules compute
+O→ ℓ = F → ℓ (Zℓ), O← ℓ = RF ← ℓ (RZℓ). (4)
+Each direction has its own RWKV-7 parameters and recurrent computation (Peng et al., 2025). The
+reverse output is realigned to the original token order before fusion. A learned sigmoid gate combines
+both directional representations:
+Gℓ = sigm(Wg ℓZℓ + bg ℓ ),
+Hℓ = Hℓ + Gℓ ⊙ O→ ℓ + (1 − Gℓ) ⊙ O← ℓ . (5)
+The outputs and gate have shape d × S; Wg ℓ ∈ Rd×d and bg ℓ ∈ Rd are learned parameters, with the bias broadcast across positions. The sigmoid acts elementwise, ⊙ denotes elementwise multiplication,
+and 1 is an all-ones array. The gate adjusts the directional contributions for each token and feature
+dimension. Layer normalization is shared between the two directional branches.
+A Fourier embedding of σ(t) produces layer-specific scale and shift vectors γℓ(t), βℓ(t) ∈ Rd. These
+modulate the fused residual stream before the shared feed-forward network:
+ˆ︁Hℓ = (1 + α tanh γℓ(t)) ⊙ Hℓ + α tanh βℓ(t). (6)
+Here α ≥ 0 controls the modulation amplitude; the nonlinearity acts elementwise, and the vectors are
+broadcast across positions. The block output is
+Hℓ+1 = ˆ︁Hℓ + FFNℓ
+(︂
+LN′ ℓ( ˆ︁Hℓ) )︂ . (7)
+The FFN operates once on the modulated fused stream. Figure 2(a) shows both directional branches,
+their fusion, and the noise-conditioning path.
+3.3 TRAINING THE TOKEN PREDICTOR
+We train the clean-token predictor from scratch with absorbing-state masking (Austin et al., 2021;
+Sahoo et al., 2024). For a packed training sequence s = (s1, . . . , sS), sample t ∼ Unif(ϵ, 1) and
+independent indicators mi ∼ Bernoulli(ρ(t)). Replacing the selected tokens by [MASK] gives ˜︁s.
+Let pθ(si | ˜︁s, σ(t)) denote the same denoiser’s clean-token probability at training position i. The
+objective applies inverse-noise weighting to masked positions:
+Ldenoise(θ) = Es,t,m
+[︄
+1
+S
+S∑︂
+i=1
+mi
+t
+(︁
+− log pθ(si | ˜︁s, σ(t)) )︁
+]︄
+. (8)
+The mask token is an input corruption state; the output head predicts clean vocabulary tokens. Both
+recurrent directions, fusion gates, noise modulation, embeddings, and feed-forward layers are trained
+jointly. Section 4 describes the experimental settings.
+5
+
+Preprint
+3.4 FULL-SEQUENCE GENERATION
+Given observed context x and answer length N, initialize u(0) = [MASK]N and use K denoising
+rounds. Each round scans [x; u(k−1)] with fresh recurrent state, so predictions at unresolved positions
+can use visible tokens on either side. Figure 2(b) shows how the updated canvas feeds the next call to
+the same denoiser.
+The default generator uses stochastic absorbing-state sampling. At round k ∈ {1, . . . , K}, let
+tk−1 = 1 − (k − 1)/K and tk = 1 − k/K. The denoiser predicts clean tokens conditioned on
+σ(tk−1). Independently for each unresolved answer position, draw a reveal indicator and a candidate:
+a(k) i ∼ Bernoulli(rk), rk = tk−1 − tk tk−1 , ˜y(k) i ∼ qi θ(· | x, u(k−1), tk−1). (9)
+Set u(k) i = ˜y(k) i when a(k) i = 1 and retain u(k−1) i otherwise. Already visible tokens remain unchanged.
+The final round has rK = 1, so every remaining mask is revealed. Within each round, candidate
+draws and reveal indicators are mutually independent conditional on the pre-reveal canvas. Revealed
+tokens provide conditioning for later rounds. The document-task evaluation uses LLaDA confidence
+sampling (Nie et al., 2025), as specified in Section 5.3.
+Computational cost. For fixed model dimensions, each bidirectional recurrent pass has O(H + N)
+sequence-mixing cost, and K full-canvas passes require O(K(H + N)) mixing operations. The
+recurrent state size is independent of sequence length, while the token canvas, activations, and
+vocabulary outputs scale with the processed length. Complete decoding also includes output-head
+computation and token sampling or selection; its cost depends on the number of rounds and the
+decoding policy.
+4 EXPERIMENTAL SETUP
+Benchmarks. Text modeling covers PTB, WikiText-2, LM1B, LAMBADA, AG News, PubMed,
+and arXiv (Marcus et al., 1993; Merity et al., 2017; Chelba et al., 2014; Paperno et al., 2016; Zhang
+et al., 2015; Cohan et al., 2018). We also evaluate six zero-shot question-answering tasks, continuation
+on News, Story, and Wiki, 16 LongBench-derived document tasks, packed-text length extrapolation
+through 64K, and decoding throughput.
+Baselines. Our experimental comparisons focus on models below 3B total parameters. The pub-
+lished DCLM references are MDLM and DiffuMamba from Singh et al. (2026); they share LaLanD’s
+corpus, tokenizer, training context, and scale-specific token budgets. MDLM is the full-attention
+reference. MDLM-OWT and BD3-LM are OpenWebText checkpoints (Sahoo et al., 2024; Arriola
+et al., 2025) that use GPT-2 tokenization.
+We use the DiffuMamba label throughout, with configurations identified by their scales in
+the tables. The 0.24B continuation baseline is trained in this work. The 2.74B entry uses
+voloshko/bidi-mamba2-1.3b-mdlm (voloshko, 2026) with GPT-NeoX tokenization. These
+checkpoint-level panels compare systems with different pretraining histories and parameter counts;
+they do not isolate architectural effects.
+Pretraining settings. We train LaLanD from scratch on DCLM (Li et al., 2024) at nominal scales
+of 0.24B and 1.3B, using 25B and 120B tokens, respectively. Their total parameter counts are 0.312B
+and 1.579B; LaLanD scale labels in the tables refer to the nominal configuration scales. Both use
+GPT-2 tokenization and 1K-token training windows. At the published 1.3B configuration scale,
+MDLM and DiffuMamba contain 1.291B and 1.681B parameters, respectively (Singh et al., 2026).
+Evaluation and generation protocols. LaLanD’s perplexity proxy is the exponential of its per-
+token masked-denoising objective, estimated with eight Monte Carlo draws at 1K. Our question-
+answering evaluations use 128 masking draws per candidate and normalized conditional-choice
+scores. The six-task panel applies that scorer across the evaluated models; the four-task panel also
+retains published reference scores. Native-token objectives use each checkpoint’s tokenizer. Output
+budgets, document metrics, decoding policies, and timing conditions are specified alongside the
+corresponding results below.
+6
+
+Preprint
+Table notation. Bold marks the best value in each comparable metric column, including ties.
+Native-token objectives are not ranked across tokenizers, and the fixed 1K normalization values are
+left unhighlighted.
+5 EXPERIMENTAL RESULTS
+The main results focus on the 1.3B configuration, component ablations, and long-context evaluation.
+Additional small-scale, continuation, fusion, and timing results are provided in Appendices A–C.
+5.1 TEXT MODELING
+At 1.3B with 120B training tokens, LaLanD records lower estimates than both published references
+on PTB, WikiText-2, LM1B, LAMBADA, and AG News; DiffuMamba remains lower on PubMed
+and arXiv (Table 1(a)).
+Table 1: 1.3B text modeling and published QA references. (a) Seven-corpus masked-diffusion
+PPL (↓); (b) zero-shot accuracy (%, ↑). MDLM and DiffuMamba results are reported by Singh et al.
+(2026); the remaining rows are evaluated in this work, with exponentiated denoising objectives for
+LaLanD PPL and normalized conditional-choice scoring for QA.
+(a) Held-out text-modeling perplexity ↓
+Model Scale (B) Tokens PTB Wiki LM1B LAMB. AGN PubM. arXiv
+MDLM 1.3 120B 101.14 36.63 99.72 36.73 67.53 23.03 23.25
+DiffuMamba 1.3 120B 99.04 34.74 102.01 36.04 68.75 22.35 22.98
+LaLanD 1.3 120B 48.17 29.97 63.93 28.62 46.70 24.27 24.90
+(b) Zero-shot question-answering accuracy (%, ↑)
+Model Scale (B) Tokens OBQA Hella. PIQA LogiQA
+MDLM 1.3 120B 26.61 34.97 60.64 21.86
+DiffuMamba 1.3 120B 32.12 37.74 62.56 29.87
+LaLanD 1.3 120B 32.40 41.84 66.81 25.65
+5.2 ZERO-SHOT QUESTION ANSWERING
+The four-task panel in Table 1(b) compares LaLanD’s normalized conditional-choice scores with the
+published MDLM and DiffuMamba results. LaLanD 1.3B records 32.40% on OpenBookQA, 41.84%
+on HellaSwag, and 66.81% on PIQA, compared with published DiffuMamba scores of 32.12%,
+37.74%, and 62.56%. DiffuMamba is higher on LogiQA, at 29.87% versus 25.65%.
+Table 2 extends the evaluation to ARC-Easy and ARC-Challenge (Clark et al., 2018) and applies the
+same conditional-choice scorer to all rows. LaLanD 1.3B reaches a six-task mean of 40.11%, the
+highest in this panel and 0.56 percentage points above the 2.74B DiffuMamba configuration (39.55%).
+LaLanD also has the highest PIQA and OpenBookQA scores. DiffuMamba leads on ARC-Easy and
+HellaSwag, MDLM-OWT on ARC-Challenge, and BD3-LM on LogiQA.
+Table 2: Zero-shot question answering. Accuracy (%, ↑) from a shared normalized conditional-
+choice scorer on six tasks; Mean6 is the unweighted mean.
+Model Scale (B) ARC-e ARC-c Hella. PIQA OBQA LogiQA Mean6
+MDLM-OWT 0.17 36.10 25.70 33.00 60.00 27.40 26.00 34.70
+BD3-LM 0.17 39.20 24.60 32.50 59.30 28.20 27.80 35.27
+DiffuMamba 2.74 49.40 25.50 42.70 64.50 29.80 25.40 39.55
+LaLanD 1.3 48.95 25.00 41.84 66.81 32.40 25.65 40.11
+7
+
+Preprint
+5.3 DOCUMENT READING AND LONG-CONTEXT UNDERSTANDING
+The LongBench-derived evaluation (Bai et al., 2024) covers all 3,750 examples across 16 tasks for
+each model. It uses a 131,072-token prefix budget, a 64-token answer budget, seed 42, and LLaDA
+confidence sampling (Nie et al., 2025). The seven reading tasks use token F1, four summarization
+tasks use ROUGE-L, TREC and the passage tasks use accuracy, and the two code tasks use edit
+similarity. Scores are reported on a 0–100 scale. LaLanD’s observed prefix lengths have a median
+of 10.2K tokens, a 90th percentile of 21.4K, and a maximum of 95.6K. LaLanD (1.3B) exceeds
+DiffuMamba (2.74B) on all seven reading tasks and 14 of the full 16 tasks, reaching a macro mean
+of 6.65 versus 5.07, a gain of 1.58 points (Table 3). On summarization, LaLanD scores higher on
+GovReport and SAMSum, while DiffuMamba scores higher on QMSum and MultiNews. LaLanD
+also leads on TREC, passage retrieval and counting, and both code-completion tasks, LCC and
+RepoBench-P.
+Table 3: LongBench-derived document tasks. Evaluation on the full test splits of 16 LongBench
+tasks (Bai et al., 2024) (3,750 examples per model). Scores are on a 0–100 scale; Mean16 is the
+unweighted task mean. MFQA is MultiFieldQA-en; 2Wiki is 2WikiMQA. Best results are bolded.
+(a) Reading comprehension (F1, ↑)
+Model Scale (B) Narr. Qasper MFQA Hotpot 2Wiki MuSiQue Trivia
+DiffuMamba 2.74 1.99 3.50 4.23 1.21 1.52 0.62 3.36
+LaLanD 1.3 3.62 5.80 7.31 3.34 4.97 1.55 9.22
+(b) Summarization (ROUGE-L) and TREC accuracy, ↑
+Model Scale (B) GovReport QMSum MultiNews SAMSum TREC
+DiffuMamba 2.74 11.29 9.87 10.71 5.91 3.50
+LaLanD 1.3 11.33 7.24 8.70 6.60 4.00
+(c) Retrieval/counting accuracy and code edit similarity, ↑
+Model Scale (B) Retrieval Count LCC RepoBench Mean16
+DiffuMamba 2.74 1.00 0.00 10.84 11.55 5.07
+LaLanD 1.3 2.00 0.50 15.95 14.31 6.65
+5.4 LENGTH EXTRAPOLATION
+Length probes use WikiText-2, arXiv, and LAMBADA. Our evaluations re-pack held-out text with
+document delimiters and average each corpus’s PPL ratio to its 1K value. Table 4 reports the mean of
+these three per-corpus ratios for LaLanD and the 2.74B DiffuMamba configuration from 512 tokens
+through 64K.
+LaLanD, trained on 1K-token windows, records a 64K-to-1K ratio of 0.901, compared with 21.720
+for the 2.74B DiffuMamba configuration. Its packed-text objective remains stable across the tested
+lengths through 64K. These length-normalized measurements describe each model’s change with
+context length; the document-task panel separately measures its ability to produce answers from long
+inputs.
+Table 4: Length extrapolation. Mean of the WikiText-2, arXiv, and LAMBADA per-corpus PPL
+ratios relative to 1K (↓).
+Relative perplexity ↓
+Model Scale (B) 512 1K 2K 4K 8K 16K 32K 64K
+DiffuMamba 2.74 1.139 1.000 0.928 0.962 1.289 2.445 7.537 21.720
+LaLanD 1.3 1.115 1.000 0.947 0.913 0.908 0.902 0.895 0.901
+8
+
+Preprint
+5.5 COMPONENT ABLATION
+The architectures combine context differently. Full-attention MDLM mixes every pair of positions
+directly. DiffuMamba uses selective state-space updates with additive directional integration, while
+LaLanD combines forward and reverse recurrent representations through a token-dependent gate. In
+the 2B-token component study, the full bidirectional configuration attains a four-corpus denoising
+objective of 5.799 nats/token, compared with 6.699 for the forward-only variant and 5.836 without
+noise modulation (Table 5). The forward-only configuration removes the reverse branch, changing
+both directional access and model capacity.
+Table 5: Component ablation. Four-corpus masked-token denoising objective (nats/token, ↓), with
+2B training tokens per configuration. Forward-only removes the reverse branch and its parameters.
+Configuration Scale (B) PTB LAMBADA AG News WikiText
+Full model 0.24 6.445 4.505 6.244 6.000
+Forward-only 0.24 7.236 5.558 7.129 6.872
+Without noise modulation 0.24 6.463 4.530 6.291 6.061
+6 DISCUSSION
+LaLanD combines two complementary mechanisms: bidirectional RWKV-7 recurrence integrates
+information across token positions within each denoising pass, while masked diffusion progressively
+refines predictions using newly revealed tokens. In the 0.24B component study, the full bidirectional
+configuration reduces the four-corpus denoising objective from 6.699 to 5.799 nats/token relative
+to the forward-only configuration (Table 5). The comparison changes both directional access and
+capacity because the forward-only variant removes the reverse branch. Noise-level modulation further
+lowers the objective from 5.836 to 5.799 nats/token.
+LaLanD’s learned directional gate balances forward and reverse recurrent representations for each
+token and feature dimension. This allows the denoiser to adjust their relative contributions according
+to the local representation. Fusion-form and initialization results are provided in Appendix B. Long-
+document question answering and code infilling motivate further study of this mechanism: their
+predictions can depend on evidence at different locations and on constraints from both preceding and
+subsequent text. Examining how the gate responds to evidence location, dependency structure, and
+diffusion noise would help characterize this behavior.
+From-scratch experiments show stronger text-modeling performance at the larger evaluated scale.
+Fixed-size recurrent states preserve linear sequence-mixing complexity per denoising pass, while
+complete decoding cost also depends on the number of passes, output-head computation, and the
+sampling policy. These results support further development of bidirectional recurrent diffusion for
+long-context language modeling.
+7 CONCLUSION
+We introduced LaLanD, a bidirectional recurrent diffusion language model that combines global
+contextual prediction with linear-cost sequence mixing. By integrating forward and reverse RWKV-
+7 representations through content-adaptive directional gating, LaLanD enables masked positions
+to incorporate information from both directions and progressively refine their predictions across
+denoising rounds. From-scratch pretraining shows stronger performance at the larger evaluated
+scale: at 1.3B, LaLanD improves reported perplexity estimates over MDLM and DiffuMamba on
+five of seven text-modeling corpora and obtains the highest six-task QA mean among the evaluated
+checkpoints. It also exceeds the 2.74B DiffuMamba configuration on 14 of 16 document tasks and
+maintains stable packed-text modeling through 64K tokens. The architecture and evaluation define a
+compact recurrent diffusion model family for continued work on long-context language modeling.
+9
+
+Preprint
+REFERENCES
+Marianne Arriola, Aaron Gokaslan, Justin T. Chiu, Zhihan Yang, Zhixuan Qi, Jiaqi Han, Sub-
+ham Sekhar Sahoo, and Volodymyr Kuleshov. Block diffusion: Interpolating between autoregres-
+sive and diffusion language models. In International Conference on Learning Representations,
+2025. URL https://proceedings.iclr.cc/paper_files/paper/2025/hash/
+7ede97c3e082c6df10a8d6103a2eebd2-Abstract-Conference.html.
+Jacob Austin, Daniel D. Johnson, Jonathan Ho, Daniel Tarlow, and Rianne van den Berg. Structured
+denoising diffusion models in discrete state-spaces. In Advances in Neural Information Processing
+Systems, volume 34, pp. 17981–17993, 2021. URL https://proceedings.neurips.cc/
+paper/2021/hash/958c530554f78bcd8e97125b70e6973d-Abstract.html.
+Yushi Bai, Xin Lv, Jiajie Zhang, Hongchang Lyu, Jiankai Tang, Zhidian Huang, Zhengxiao Du,
+Xiao Liu, Aohan Zeng, Lei Hou, Yuxiao Dong, Jie Tang, and Juanzi Li. LongBench: A bilingual,
+multitask benchmark for long context understanding. In Proceedings of the 62nd Annual Meeting of
+the Association for Computational Linguistics (Volume 1: Long Papers), pp. 3119–3137, 2024. doi:
+10.18653/v1/2024.acl-long.172. URL https://aclanthology.org/2024.acl-long.
+172/.
+Ciprian Chelba, Tomas Mikolov, Mike Schuster, Qi Ge, Thorsten Brants, Phillipp Koehn, and
+Tony Robinson. One billion word benchmark for measuring progress in statistical language
+modeling. In Interspeech, pp. 2635–2639, 2014. URL https://www.isca-archive.org/
+interspeech_2014/chelba14_interspeech.html.
+Peter Clark, Isaac Cowhey, Oren Etzioni, Tushar Khot, Ashish Sabharwal, Carissa Schoenick, and
+Oyvind Tafjord. Think you have solved question answering? try ARC, the AI2 reasoning challenge.
+arXiv preprint arXiv:1803.05457, 2018. URL https://arxiv.org/abs/1803.05457.
+Arman Cohan, Franck Dernoncourt, Doo Soon Kim, Trung Bui, Seokhwan Kim, Walter Chang,
+and Nazli Goharian. A discourse-aware attention model for abstractive summarization of long
+documents. In Proceedings of the 2018 Conference of the North American Chapter of the Associa-
+tion for Computational Linguistics: Human Language Technologies, pp. 615–621, 2018. URL
+https://aclanthology.org/N18-2097/.
+Tri Dao and Albert Gu. Transformers are SSMs: Generalized models and efficient algorithms through
+structured state space duality. In Proceedings of the International Conference on Machine Learning,
+volume 235, pp. 10041–10071, 2024. URL https://proceedings.mlr.press/v235/
+dao24a.html.
+Albert Gu and Tri Dao. Mamba: Linear-time sequence modeling with selective state spaces. In
+Conference on Language Modeling, 2024. URL https://openreview.net/forum?id=
+tEYskw1VY2.
+Albert Gu, Karan Goel, and Christopher Ré. Efficiently modeling long sequences with structured
+state spaces. In International Conference on Learning Representations, 2022. URL https:
+//openreview.net/forum?id=uYLFoz1vlAC.
+Ari Holtzman, Jan Buys, Li Du, Maxwell Forbes, and Yejin Choi. The curious case of neural text
+degeneration. In International Conference on Learning Representations, 2020. URL https:
+//openreview.net/forum?id=rygGQyrFvH.
+Angelos Katharopoulos, Apoorv Vyas, Nikolaos Pappas, and François Fleuret. Transformers
+are RNNs: Fast autoregressive transformers with linear attention. In Proceedings of the
+International Conference on Machine Learning, volume 119, pp. 5156–5165, 2020. URL
+https://proceedings.mlr.press/v119/katharopoulos20a.html.
+Jinha Kim, Younghun Roh, and Jaeyeon Kim. Retrofitting linear attention into diffusion language
+models. In COLM Workshop on Non-Autoregressive Language Models for Fast and Flexible Text
+Generation, 2026. URL https://arxiv.org/abs/2608.06628. Accepted workshop
+paper; non-archival.
+10
+
+Preprint
+Hugo Lavenant and Giacomo Zanella. Error bounds and optimal schedules for masked diffusions
+with factorized approximations. arXiv preprint arXiv:2510.25544, 2025. URL https://arxiv.
+org/abs/2510.25544.
+Jeffrey Li, Alex Fang, Georgios Smyrnis, Maor Ivgi, Matt Jordan, Samir Gadre, et al. DataComp-LM:
+In search of the next generation of training sets for language models. In Advances in Neural
+Information Processing Systems, volume 37, pp. 14200–14282, 2024. doi: 10.52202/079017-0455.
+URL https://proceedings.neurips.cc/paper_files/paper/2024/
+hash/19e4ea30dded58259665db375885e412-Abstract-Datasets_and_
+Benchmarks_Track.html.
+Ke Lin, Yiyang Luo, Zhaolong Su, Yunya Song, and Anyi Rao. Triplet-block diffusion RWKV. In
+Findings of the Association for Computational Linguistics: EMNLP 2026, 2026. URL https:
+//arxiv.org/abs/2605.25969.
+Aaron Lou, Chenlin Meng, and Stefano Ermon. Discrete diffusion modeling by estimating the ratios
+of the data distribution. In Proceedings of the International Conference on Machine Learning,
+volume 235, pp. 32819–32848, 2024. URL https://proceedings.mlr.press/v235/
+lou24a.html.
+Mitchell P. Marcus, Beatrice Santorini, and Mary Ann Marcinkiewicz. Building a large annotated
+corpus of english: The penn treebank. Computational Linguistics, 19(2):313–330, 1993. URL
+https://aclanthology.org/J93-2004/.
+Stephen Merity, Caiming Xiong, James Bradbury, and Richard Socher. Pointer sentinel mixture
+models. In International Conference on Learning Representations, 2017. URL https://
+openreview.net/forum?id=Byj72udxe.
+Shen Nie, Fengqi Zhu, Zebin You, Xiaolu Zhang, Jingyang Ou, Jun Hu, Jun Zhou, Yankai Lin,
+Ji-Rong Wen, and Chongxuan Li. Large language diffusion models. In Advances in Neural
+Information Processing Systems, volume 38, pp. 50608–50646, 2025. doi: 10.52202/085713-1689.
+URL https://proceedings.neurips.cc/paper_files/paper/2025/hash/
+48b383b24230e0e6e649d9c98dae4d8c-Abstract-Conference.html.
+Denis Paperno, Germán Kruszewski, Angeliki Lazaridou, Ngoc Quan Pham, Raffaella Bernardi,
+Sandro Pezzelle, Marco Baroni, Gemma Boleda, and Raquel Fernández. The LAMBADA dataset:
+Word prediction requiring a broad discourse context. In Proceedings of the 54th Annual Meeting
+of the Association for Computational Linguistics (Volume 1: Long Papers), pp. 1525–1534, 2016.
+doi: 10.18653/v1/P16-1144. URL https://aclanthology.org/P16-1144/.
+Bo Peng, Eric Alcaide, Quentin Anthony, Alon Albalak, Samuel Arcadinho, Stella Biderman, et al.
+RWKV: Reinventing RNNs for the transformer era. In Findings of the Association for Computa-
+tional Linguistics: EMNLP 2023, pp. 14048–14077, 2023. doi: 10.18653/v1/2023.findings-emnlp.
+936. URL https://aclanthology.org/2023.findings-emnlp.936/.
+Bo Peng, Ruichong Zhang, Daniel Goldstein, Eric Alcaide, Xingjian Du, Haowen Hou, Jiaju Lin,
+Jiaxing Liu, Janna Lu, William Merrill, Guangyu Song, Kaifeng Tan, Saiteja Utpala, Nathan
+Wilce, Johan S. Wind, Tianyi Wu, Daniel Wuttke, and Christian Zhou-Zheng. RWKV-7 “goose”
+with expressive dynamic state evolution. In Conference on Language Modeling, 2025. URL
+https://openreview.net/forum?id=ayB1PACN5j.
+Krishna Pillutla, Swabha Swayamdipta, Rowan Zellers, John Thickstun, Sean Welleck, Yejin
+Choi, and Zaid Harchaoui. MAUVE: Measuring the gap between neural text and human
+text using divergence frontiers. In Advances in Neural Information Processing Systems,
+volume 34, 2021. URL https://proceedings.neurips.cc/paper/2021/hash/
+260c2432a0eecc28ce03c10dadc078a4-Abstract.html.
+Subham Sekhar Sahoo, Marianne Arriola, Yair Schiff, Aaron Gokaslan, Edgar Marro-
+quin, Justin T. Chiu, Alexander Rush, and Volodymyr Kuleshov. Simple and effective
+masked diffusion language models. In Advances in Neural Information Processing
+Systems, volume 37, pp. 130136–130184, 2024. doi: 10.52202/079017-4135. URL
+https://proceedings.neurips.cc/paper_files/paper/2024/hash/
+eb0b13cc515724ab8015bc978fdde0ad-Abstract-Conference.html.
+11
+
+Preprint
+Vaibhav Singh, Oleksiy Ostapenko, Pierre-André Noël, Eugene Belilovsky, and Torsten Scholak.
+DiffuMamba: High-throughput diffusion LMs with Mamba backbone. In Proceedings of the
+International Conference on Machine Learning, volume 306 of Proceedings of Machine Learning
+Research, 2026. URL https://arxiv.org/abs/2511.15927. Version 4.
+voloshko. Bidirectional Mamba-2 MDLM model card. Hugging Face model repository, 2026.
+URL https://huggingface.co/voloshko/bidi-mamba2-1.3b-mdlm. Accessed
+November 12, 2026.
+Lipeng Wan, Jianhui Gu, Junjie Ma, Jianguo Huang, Shiguang Sun, Siyuan Li, and Xuguang Lan.
+Progressive refinement regulation for accelerating diffusion language model decoding. arXiv
+preprint arXiv:2603.04514, 2026. URL https://arxiv.org/abs/2603.04514v1.
+Songlin Yang, Bailin Wang, Yikang Shen, Rameswar Panda, and Yoon Kim. Gated linear attention
+transformers with hardware-efficient training. In Proceedings of the International Conference
+on Machine Learning, volume 235, pp. 56501–56523, 2024. URL https://proceedings.
+mlr.press/v235/yang24ab.html.
+Xiang Zhang, Junbo Zhao, and Yann LeCun. Character-level convolutional networks for text
+classification. In Advances in Neural Information Processing Systems, volume 28, 2015. URL
+https://arxiv.org/abs/1509.01626.
+12
+
+Preprint
+A ADDITIONAL QUALITY EVALUATIONS
+A.1 SMALL-SCALE TEXT MODELING AND QUESTION ANSWERING
+At 0.24B with 25B training tokens, LaLanD’s PTB estimate is 153.12 and its LAMBADA estimate is
+46.84, compared with 153.47 for MDLM on PTB and 46.66 for DiffuMamba on LAMBADA. The
+best published reference is lower on each of the seven corpora (Table A.1(a)).
+The six-task question-answering mean at this scale is 32.60%, compared with 34.70% for MDLM-
+OWT and 35.27% for BD3-LM (Table A.1(b)). The same normalized conditional-choice scorer is
+used for all three rows. LaLanD uses 25B DCLM training tokens; the BD3-LM training budget is
+524B tokens. Increasing LaLanD from 0.24B to 1.3B improves every text-modeling score and all six
+QA scores (Tables 1 and 2).
+Table A.1: Supplementary small-scale quality results. (a) Seven-corpus PPL after 25B DCLM
+training tokens (↓). MDLM and DiffuMamba are published results (Singh et al., 2026); LaLanD is
+evaluated in this work. (b) Six-task QA accuracy (%, ↑) for LaLanD 0.24B and the 0.17B checkpoints;
+Mean6 is the unweighted task mean.
+(a) Text-modeling perplexity ↓
+Model Scale (B) Tokens PTB Wiki LM1B LAMB. AGN PubM. arXiv
+MDLM 0.24 25B 153.47 49.06 142.25 49.06 105.06 29.83 43.79
+DiffuMamba 0.24 25B 99.04 51.35 169.92 46.66 112.59 33.98 33.20
+LaLanD 0.24 25B 153.12 88.25 148.76 46.84 145.99 60.98 56.43
+(b) Zero-shot question answering (%, ↑)
+Model Scale (B) ARC-e ARC-c Hella. PIQA OBQA LogiQA Mean6
+MDLM-OWT 0.17 36.10 25.70 33.00 60.00 27.40 26.00 34.70
+BD3-LM 0.17 39.20 24.60 32.50 59.30 28.20 27.80 35.27
+LaLanD 0.24 36.28 23.04 28.64 59.03 27.40 21.20 32.60
+A.2 CONTINUATION QUALITY AND NATIVE DENOISING
+The continuation comparison uses 0.24B configurations with 16-token prefixes and 64-token outputs
+on News (5,000 examples), Story (5,000), and Wiki (1,792). MAUVE measures similarity to the
+reference-text distribution using GPT-2 features (Pillutla et al., 2021); Rep-4 measures repeated
+four-grams (Holtzman et al., 2020). Each model uses its selected sampling configuration.
+LaLanD has higher continuation MAUVE than DiffuMamba on News and Wiki, while DiffuMamba
+is higher on Story. LaLanD has lower four-gram repetition on all three corpora (Table A.2(b)). Panel
+(a) reports native-token denoising objectives using each model’s tokenizer. Within LaLanD, scaling
+from 0.24B to 1.3B lowers this objective on all four corpora.
+13
+
+Preprint
+Table A.2: Text modeling and continuation. (a) Native-token text-modeling objectives (nats/token),
+using each checkpoint’s tokenizer (Section 4); values are not ranked across tokenizers. (b) MAUVE
+(↑) (Pillutla et al., 2021) and four-gram repetition (↓) (Holtzman et al., 2020), evaluated with 16-token
+prefixes and 64-token continuations from 0.24B models.
+(a) Native-token objective (nats/token)
+Model Scale (B) PTB WikiText LAMBADA AG News
+MDLM-OWT 0.17 4.43 3.87 3.89 4.38
+BD3-LM 0.17 4.48 3.90 3.80 4.24
+LaLanD 0.24 5.03 4.48 3.85 4.98
+DiffuMamba 2.74 4.30 3.92 4.01 4.55
+LaLanD 1.3 3.87 3.40 3.35 3.84
+(b) 0.24B corpus-conditioned continuation
+Model Scale (B) News (n = 5,000) Story (n = 5,000) Wiki (n = 1,792)
+MAUVE Rep-4 MAUVE Rep-4 MAUVE Rep-4
+DiffuMamba 0.24 0.042 0.484 0.365 0.423 0.156 0.424
+LaLanD 0.24 0.051 0.469 0.355 0.376 0.184 0.423
+B FUSION SENSITIVITY
+We compare learned directional fusion with fixed equal-weight fusion using 0.24B configurations
+trained for 2B tokens. The mean denoising objective over four text corpora is 5.79188 nats/token for
+learned fusion with initial bias 0, 5.79233 for fixed fusion with weight 0.5, and 5.79875 for learned
+fusion with initial bias 4. The best learned setting improves on fixed fusion by 0.00045 nats/token.
+This is a small difference at the tested training budget.
+C DECODING COST
+The 1.3B relative-throughput comparison reports two decoding regimes (Table C.1). At 64K with
+full-canvas decoding, LaLanD reaches 7.3× the MDLM reference throughput, compared with 8.2×
+for DiffuMamba. At 256K with block-cache decoding, the respective ratios are 2.5× and 2.3×. The
+block-cache column refers to a separate decoding configuration; its throughput does not measure the
+full-canvas sampler described in Section 3.4. These regime-specific ratios are reported separately
+from the full-canvas H100 timings in Table C.2.
+Table C.1: Throughput under two decoding regimes. Reported throughput ratios relative to full-
+attention MDLM within each regime (↑); MDLM and DiffuMamba reference values follow Singh
+et al. (2026).
+Throughput ratios (MDLM = 1.0×) ↑
+Model Scale (B) Full-canvas / 64K Block-cache / 256K
+MDLM 1.3 1.0× 1.0×
+DiffuMamba 1.3 8.2× 2.3×
+LaLanD 1.3 7.3× 2.5×
+14
+
+Preprint
+Table C.2: Forward-pass and complete-decoding measurements. (a) LaLanD 1.3B forward-pass
+processing on one H100; (b) complete output generation under K = S/16 full-canvas calls for
+LaLanD and DiffuMamba.
+(a) LaLanD 1.3B single-call profile
+S (tokens) K (calls) Input tok/s ms/call GPU
+1,024 64 29,209 35.1 H100
+16,384 1,024 37,545 436.4 H100
+65,536 4,096 37,728 1,737.1 H100
+(b) Complete decoding, output tokens/s ↑
+Model Scale (B) 1K 16K 64K
+DiffuMamba 2.74 131.8 55.0 13.5
+LaLanD 1.3 455.8 36.6 9.2
+A separate H100 timing study at batch size one distinguishes input processing per model call from
+completed output generation (Table C.2). LaLanD processes 29,209–37,728 input tokens per second
+across 1K–64K canvases. In full-canvas generation with K = S/16 calls for canvas length S, its
+output throughput is 455.8, 36.6, and 9.2 tokens/s at 1K, 16K, and 64K. The 2.74B DiffuMamba
+configuration is slower at 1K and faster at 16K and 64K.
+With K = S/16, the number of full-canvas scans grows with canvas length, accounting for the drop
+in output tokens per second. LaLanD’s sequence mixing is linear in canvas length per call; complete
+generation cost also depends on the call count and the decoding regime.
+15

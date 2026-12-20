@@ -1,0 +1,46 @@
+# Quick smoke test (~$0.05 on SubQ Savant 1.4, or $0 with --mock)
+name: savant-1.4-quick-smoke
+provider: subq
+model: subq-savant-1.4
+api_mode: chat_completions
+
+context_ladder:
+  - 32000
+  - 128000
+
+efforts:
+  - low
+
+tier1_depths:
+  - 0.05
+  - 0.50
+  - 0.95
+tier1_aggregation_count: 12
+tier1_override_steps: 5
+tier1_abstention_questions: 6
+
+suites:
+  - tier1_niah
+  - tier1_multihop
+  - tier1_aggregation
+  - tier1_overrides
+  - tier1_abstention
+  - tier2_code
+  - tier2_legal
+  - tier2_finance
+  - tier2_science
+  - tier2_multimodal
+  - tier2_agentic
+  - tier3_cache
+
+tier2_code_tokens: 64000
+tier2_legal_tokens: 64000
+tier2_finance_tokens: 64000
+tier2_science_tokens: 64000
+tier2_multimodal_tokens: 64000
+tier2_agentic_tokens: 64000
+tier3_cache_tokens: 64000
+
+max_budget_usd: 2.0
+max_tokens: 16384
+seed: 42

@@ -1,0 +1,24 @@
+# Virtual environments & Python build/cache artifacts
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+dist/
+build/
+.DS_Store
+
+# Environment & secrets (keep .env.example)
+.env
+.env.*
+*.env
+!.env.example
+
+# Exclude all PDFs anywhere in the repo
+*.pdf
+
+# Exclude nested third-party git clones (flattened bundles remain tracked)
+data/repos/fastapi/
+data/repos/starlette/
+data/repos/pydantic/

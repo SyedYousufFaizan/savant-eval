@@ -1,0 +1,48 @@
+{
+  "name": "savant-1.4-full-4m-suite",
+  "provider": "subq",
+  "model": "subq-savant-1.4",
+  "api_mode": "chat_completions",
+  "context_ladder": [
+    32000,
+    128000,
+    512000,
+    1000000,
+    2000000,
+    3500000
+  ],
+  "efforts": [
+    "high"
+  ],
+  "tier1_depths": [
+    0.05,
+    0.25,
+    0.5,
+    0.75,
+    0.95
+  ],
+  "tier1_aggregation_count": 30,
+  "tier1_override_steps": 7,
+  "tier1_abstention_questions": 10,
+  "suites": [
+    "tier2"
+  ],
+  "tier2_code_tokens": 1500000,
+  "tier2_legal_tokens": 2000000,
+  "tier2_finance_tokens": 2000000,
+  "tier2_science_tokens": 1500000,
+  "tier2_multimodal_tokens": 1500000,
+  "tier2_agentic_tokens": 1500000,
+  "tier3_cache_tokens": 2000000,
+  "tier3_ceiling_tokens": [
+    3500000,
+    3900000
+  ],
+  "max_budget_usd": 25.0,
+  "max_tokens": 32768,
+  "tpm_input_limit": 4800000,
+  "inline_payload_limit_bytes": 23068672,
+  "seed": 42,
+  "data_dir": "data",
+  "results_dir": "results"
+}

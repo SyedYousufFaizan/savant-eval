@@ -1,0 +1,74 @@
+{
+  "total_points": 45.58,
+  "max_evaluated_points": 55.0,
+  "normalized_pct": 82.87,
+  "buckets": [
+    {
+      "bucket": "effective_context_ssa",
+      "label": "Effective Context & Sparse Stress Tests",
+      "weight": 30.0,
+      "earned_points": 0.0,
+      "normalized_score": 0.0,
+      "case_count": 0,
+      "passed_count": 0,
+      "notes": "Not evaluated in this run"
+    },
+    {
+      "bucket": "real_world_domain",
+      "label": "Real-World Domain Accuracy",
+      "weight": 30.0,
+      "earned_points": 27.48,
+      "normalized_score": 0.916,
+      "case_count": 8,
+      "passed_count": 7,
+      "notes": "7/8 passed (avg score 91.6%)"
+    },
+    {
+      "bucket": "calibration_honesty",
+      "label": "Calibration & Honesty",
+      "weight": 15.0,
+      "earned_points": 0.0,
+      "normalized_score": 0.0,
+      "case_count": 0,
+      "passed_count": 0,
+      "notes": "Not evaluated in this run"
+    },
+    {
+      "bucket": "instruction_tool_json",
+      "label": "Instruction & Tool/JSON Adherence",
+      "weight": 10.0,
+      "earned_points": 10.0,
+      "normalized_score": 1.0,
+      "case_count": 1,
+      "passed_count": 1,
+      "notes": "1/1 passed (avg score 100.0%)"
+    },
+    {
+      "bucket": "efficiency_economics",
+      "label": "Efficiency & Economics",
+      "weight": 15.0,
+      "earned_points": 8.1,
+      "normalized_score": 0.54,
+      "case_count": 0,
+      "passed_count": 0,
+      "notes": "Cost/correct=$0.198, cache_hit=n/a, TTFT/1M=40.83s"
+    }
+  ],
+  "operational": {
+    "total_cases": 9,
+    "completed_cases": 9,
+    "error_cases": 0,
+    "overall_pass_rate": 0.8889,
+    "total_prompt_tokens": 15756426,
+    "total_cached_tokens": 0,
+    "total_completion_tokens": 19095,
+    "total_reasoning_tokens": 12870,
+    "reasoning_token_share": 0.674,
+    "total_cost_usd": 1.5852,
+    "cost_per_correct_usd": 0.1981,
+    "cache_hit_ratio": null,
+    "cache_ttft_speedup": null,
+    "avg_ttft_sec_per_1m_large": 40.833,
+    "avg_ttft_small_sec": null
+  }
+}

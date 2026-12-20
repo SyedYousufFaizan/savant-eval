@@ -1,0 +1,782 @@
+=== ARXIV PAPER: 2512.07011v2 | 2025-12-07 | Block Sparse Flash Attention ===
+Block Sparse Flash Attention
+Daniel Ohayon
+Corma
+Technion – Haifa, Israel
+daniel@corma.ai
+Itay Lamprecht∗
+Crusoe AI
+Technion – Haifa, Israel
+itayl@campus.technion.ac.il
+Itay Hubara
+Technion – Haifa, Israel
+itayhubara@gmail.com
+Israel Cohen
+Technion – Haifa, Israel
+icohen@ee.technion.ac.il
+Daniel Soudry
+Technion – Haifa, Israel
+daniel.soudry@gmail.com
+Noam Elata
+Technion – Haifa, Israel
+noamelata@technion.ac.il
+Abstract
+Modern large language models increasingly require long contexts for reasoning
+and multi-document tasks, but attention’s quadratic complexity creates a severe
+computational bottleneck. We present Block Sparse Flash Attention (BSFA), a
+drop-in replacement that accelerates long-context inference while preserving model
+quality. Unlike methods that predict importance before computing scores, BSFA
+computes exact query-key similarities to select the top-k most important value
+blocks for each query. By comparing per-block maximum scores against calibrated
+thresholds, we skip approximately 50% of the computation and memory transfers
+for pruned blocks. Our training-free approach requires only a one-time threshold
+calibration on a small dataset to learn the per-layer and per-head attention score
+distributions. We provide a CUDA kernel implementation that can be used as a
+drop-in replacement for FlashAttention. On Llama-3.1-8B, BSFA achieves up
+to 1.13× end-to-end speedup on LongBench with only a 1.1% accuracy drop,
+and up to 1.24× on Needle-in-a-Haystack retrieval at a 1% accuracy drop. The
+attention kernel itself accelerates by up to 1.38×. We compare BSFA against
+five recent sparse attention baselines (SpargeAttention, MInference, FlexPrefill,
+XAttention, and BLASST), and verify the method on Qwen2.5-7B and on A6000
+and H100 GPUs. The implementation is available at https://github.com/
+Danielohayon/Block-Sparse-Flash-Attention.
+1 Introduction
+Large language models have become the backbone of modern AI systems [Brown et al., 2020, Touvron
+et al., 2023, Achiam et al., 2023], enabling state-of-the-art performance in generation [Achiam et al.,
+2023], reasoning [Wei et al., 2022, Kojima et al., 2022], and retrieval-augmented applications [Lewis
+et al., 2020, Borgeaud et al., 2022]. At their core lies scaled dot-product attention [Vaswani et al.,
+2017], whose quadratic compute and storage in the sequence length becomes the dominant bottleneck
+as practitioners push contexts to hundreds of thousands of tokens, where attention operations consume
+the majority of inference time and can account for over 90% of total FLOPs in long-context scenarios.
+FlashAttention [Dao et al., 2022, Dao, 2023] eliminates the memory side of this bottleneck by tiling
+computation into streaming updates, but the arithmetic work of multiplying every query against every
+key, applying softmax, then aggregating values remains O(N 2) FLOPs, a cost that in general cannot
+be made subquadratic [Alman and Song, 2023, Alman and Yu, 2024].
+Empirical evidence shows that attention distributions are highly sparse (Section 2), motivating sparse
+attention methods that reduce computation by avoiding certain query-key interactions [Beltagy
+et al., 2020, Roy et al., 2020, Kitaev et al., 2020]. The dominant strategy in this literature is to
+∗Work done while at Habana Labs (Intel).
+40th Conference on Neural Information Processing Systems (NeurIPS 2026).
+arXiv:2512.07011v2  [cs.LG]  29 Sep 2026
+
+(a) 32K
+ (b) 64K
+(c) 128K
+Figure 1: Accuracy-latency trade-offs on RULER for 32K (top-left), 64K (top-right), and 128K (bot-
+tom). BSFA (blue) maintains high accuracy with consistent speedups, outperforming SpargeAttention
+(orange). Each point is a different sparsity level (Table 6).
+predict importance before observing the scores (via fixed patterns, hashing, clustering, or pooled
+approximations of QK⊤) and commit to pruning decisions on that prediction. Such predictive early
+pruning risks accuracy degradation when relevant tokens are scattered unpredictably across long
+contexts.
+We propose Block Sparse Flash Attention (BSFA), which inverts this strategy. BSFA computes all
+query-key scores exactly within FlashAttention’s tiled framework, then uses the per-block maximum
+scores to decide which value blocks to process. Blocks whose maximum scores fall below a
+calibrated threshold are skipped, so their values are not loaded from HBM, the PV multiplication is
+not performed, and the running softmax statistics are not updated. This exploits the observation that
+blocks with uniformly low scores contribute negligibly after softmax normalization. If no query-key
+pair in a block has high enough similarity, the entire block can be skipped without meaningful impact
+on the output. By preserving exact score computation while selectively skipping the value-side work,
+BSFA achieves substantial speedups without the accuracy risks of early pruning.
+Across our evaluation, BSFA is the only method that reaches the ≥99%-accuracy band on LongBench
+while accelerating long-context inference and avoiding the slowdowns at short and medium context
+lengths that affect MInference, FlexPrefill, and XAttention. Experiments on Llama-3.1-8B demon-
+strate that BSFA achieves up to 1.13× end-to-end speedup on real-world LongBench tasks with
+only a 1.1% drop from baseline accuracy, and up to 1.24× on Needle-in-a-Haystack retrieval at 99%
+baseline accuracy. The underlying attention kernel itself is sped up by up to 1.38× at higher sparsity
+levels (Section 5). Comparing against five recent sparse attention methods (SpargeAttention [Zhang
+et al., 2025], MInference [Jiang et al., 2024], FlexPrefill [Lai et al., 2025], XAttention [Xu et al.,
+2025], and BLASST [Yuan et al., 2025]), BSFA reaches the ≥99%-accuracy band on LongBench at
+speedups comparable to MInference and XAttention, while SpargeAttention and FlexPrefill cannot
+reach this band and BLASST loses more accuracy at matched sparsity. The pre-attention selection
+methods (MInference, FlexPrefill, XAttention) additionally regress to as low as 0.17× on contexts
+under 16K, where BSFA stays within a few percent of dense. We additionally verify these results on
+Qwen2.5-7B and on A6000 and H100 GPUs. We release a CUDA kernel extending FlashAttention-2
+as a drop-in replacement.
+2
+
+2 Background
+Scaled dot-product attention. Transformers use multi-head scaled dot-product attention to process
+sequences [Vaswani et al., 2017], where each head computes softmax(QK⊤/ √ d)V and Q,K,V
+are linear projections of the input. Both the score computation QK⊤ and value aggregation PV
+scale as O(N 2d), dominating computation for long sequences. For Llama-3.1-8B at 128K tokens
+each of these quadratic operations alone requires ∼32× the FLOPs of a single linear projection (see
+Appendix B.1).
+FlashAttention FlashAttention-2 (FA-2) [Dao, 2023] computes exact attention without materializ-
+ing the full N × N score matrix by tiling queries into MQ blocks of size BM and keys/values into
+MKV blocks of size BN , keeping intermediate results in fast on-chip SRAM while streaming from
+HBM. For each tile (i, j), FA-2 performs two equally expensive matrix multiplications (computing
+scores Sij = QiK⊤ j and the value aggregation ˜PijVj, each 2BMBNd FLOPs) while loading both
+Kj and Vj blocks from HBM. FA-2 removes the memory bottleneck but still computes all O(N 2)
+interactions, motivating block-sparse approaches that selectively skip negligible blocks (Appendix B.2
+provides full algorithmic details).
+Empirical sparsity patterns. Attention distributions in transformers exhibit inherent sparsity. The
+phenomenon of rank collapse [Dong et al., 2021, Saada et al., 2025] forces attention matrices to
+degenerate into low-rank forms in deeper layers, concentrating mass on a small number of positions.
+As a result, models consistently develop attention sinks at initial positions [Xiao et al., 2024] and
+concentrate on sparse “heavy hitter” tokens [Zhang et al., 2023, Zucchet et al., 2025], while most
+query-key interactions contribute negligibly to the output [Tang et al., 2024].
+3 Related Work
+As transformers scale to longer contexts, various approaches have emerged to reduce attention’s
+quadratic complexity. Since attention consists of three main operations (computing QK scores,
+applying softmax, and computing PV products), different methods target different subsets of these
+operations. We categorize existing work by which operations they optimize and when sparsity
+decisions are made.
+Predicting importance before scoring. Methods that avoid computing QK⊤ for certain pairs can
+in principle achieve the greatest speedup by eliminating all three operations for pruned blocks, but
+must predict importance without observing the actual attention scores. Pattern-based approaches fix
+sparsity a priori using local windows with global tokens [Beltagy et al., 2020], strided patterns [Child
+et al., 2019], or block-diagonal structures [Gupta et al., 2021], and cannot adapt to content-specific
+importance. Content-aware approaches predict importance from approximations of the score matrix.
+Hashing groups similar tokens [Kitaev et al., 2020], clustering does the same with online k-means
+[Roy et al., 2020], and Quest [Tang et al., 2024] uses lightweight query-aware heuristics to prune
+key-value pairs.
+A more recent line of work targets prefill specifically. SpargeAttention [Zhang et al., 2025] compresses
+Q/K blocks via mean-pooling for a coarse global filter, and inside the kernel additionally skips PV
+when the block local maximum is far below the running global maximum. MInference [Jiang et al.,
+2024] assigns each attention head offline to one of three sparse patterns (A-shape, Vertical-Slash,
+Block-Sparse) via kernel-aware search. FlexPrefill [Lai et al., 2025] chooses per-head patterns and
+indices online from pooled-block and last-block approximations, controlled by a coverage threshold
+γ. XAttention [Xu et al., 2025] sums strided antidiagonals of the score block as a cheap importance
+proxy, selecting blocks by a cumulative-mass threshold. What unifies these methods is that pruning
+commits before exact scores are seen, with sparse patterns varying across queries, heads, and inputs.
+Variable per-query workload bottlenecks GPU kernels at the slowest thread, and the pre-attention
+work introduces a fixed overhead that becomes a regression on shorter sequences, a phenomenon we
+observe in Section 5.
+Gating after scoring. H2O [Zhang et al., 2023] tracks cumulative attention weights during decoding
+and evicts low-scoring KV cache entries. This targets decode-time memory rather than prefill compute,
+3
+
+(a) block-max scores smax(i,j)
+query block i
+0
+5
+10
+15
+20
+key / value block j
+0 5 10 15 20
+Tℓ,h,i(k=6)
+per (layer, head, row)
+−∞
+−∞
+−∞
+−∞
+−∞
+−∞
+−∞
+Tℓ,h,14(k=6) = -0.55
+row i = 14 apply Tℓ,h,14(k=6)
+(b) keep j if smax(i,j)  ≥ Tℓ,h,i(k=6)
+0
+5
+10
+15
+20
+key / value block j
+0 5 10 15 20
+scale
+2.7
+-2.7
+0
+kept diagonal skipped causal mask
+Figure 2: BSFA mechanism. (a) Per-block maxima s(i,j) max are computed exactly within the FlashAt-
+tention tile. The center column visualizes the calibrated threshold tensor T (k) ℓ,h,i (k =6 shown), one
+value per query row, with hatched −∞ entries where fewer than k off-diagonal candidates exist. (b)
+Off-diagonal blocks are kept (green) if s(i,j) max ≥ T (k) ℓ,h,i. Diagonal blocks (orange) always run; skipped
+blocks (grey) avoid the Vj load and the PV matmul. The highlighted row i = 14 traces a single
+gating decision across all three panels.
+and evicted tokens cannot be recovered later. StreamingLLM [Xiao et al., 2024] retains attention-sink
+tokens plus a sliding window for streaming, but uses fixed patterns rather than content-based selection.
+KV-cache compression methods such as KVzip [Kim et al., 2025] and KVzap [Jegou and Jeblick,
+2026] reduce the memory footprint of the KV cache. Neither reports a prefill or time-to-first-token
+speedup, the latency BSFA targets, so they complement BSFA rather than replace it.
+BLASST [Yuan et al., 2025], like BSFA, gates blocks based on attention-score maxima rather
+than approximations, and is the closest method to ours methodologically. The two approaches
+differ in threshold parameterization and in comparison reference. BLASST applies a single global
+threshold per (model, target-sparsity) scaling with context length, while BSFA stores a per-(layer,
+head, position) threshold table calibrated offline that directly targets the per-layer/head heterogeneity
+shown in BLASST’s Figure 7. BLASST also gates based on the gap to a running global maximum
+(variable sparsity across queries and positions), where BSFA’s fixed-k design yields a uniform per-
+query workload that avoids the slowest-thread bottleneck. We compare against BLASST’s public
+release on H100, since no A100 implementation is provided.
+∆-Attention [Willette et al., 2025] addresses the complementary problem of correcting distributional
+shift from sparse prefill via dense-sparse output differences for sampled query rows. This correction
+is orthogonal to block selection and could potentially be combined with BSFA.
+Learned sparsity. SparseK [Lou et al., 2024] and SeerAttention [Gao et al., 2024b] learn which
+keys to attend to through trainable scoring networks with differentiable selection. While these yield
+adaptive, content-aware sparsity, they require modifying the model architecture and fine-tuning. In
+contrast, our method remains training-free: we calibrate thresholds offline on a small dataset without
+updating any model weights or introducing learnable components.
+Approximation methods. Orthogonal to selection-based sparsity, kernel-based [Choromanski
+et al., 2020] and low-rank [Xiong et al., 2021] methods replace softmax attention with computa-
+tionally cheaper approximations. While these offer strong asymptotic complexity guarantees, they
+fundamentally alter the attention mechanism and require architectural changes.
+4 Method
+We present Block Sparse Flash Attention (BSFA), which accelerates long-context prefill by selecting
+the top-k most important value blocks for each query using calibrated thresholds (Figure 2). Building
+4
+
+on FlashAttention’s [Dao, 2023] tiled computation, BSFA adds a single check after each score block:
+if the per-block maximum score falls below a calibrated threshold specific to that layer, head, and
+position, the block’s values are not loaded from HBM and the corresponding PV multiplication is
+skipped.
+Block-level sparsity can be reliably detected through exact-score maxima rather than predicted before
+observing scores. Computing all QK⊤ products preserves attention fidelity, while the skipped PV
+multiplication and value loads constitute approximately 50% of attention FLOPs and 50% of HBM
+bandwidth (Section 4.3). Operating at block granularity aligns with tensor cores and amortizes each
+gating decision over thousands of value loads. Following FlashAttention’s tiling, Q,K,V ∈ RN×d
+are partitioned into blocks of size BM and BN , and the number of retained blocks k serves as our
+sparsity parameter. An additional advantage of fixed-k is improved GPU utilization, since variable
+sparsity creates workload imbalance bottlenecked by the slowest thread.
+4.1 Gating Mechanism
+Our gating mechanism determines which value blocks to process by examining the maximum attention
+score within each query-key block pair. For each block pair (i, j) with j < i in the causal setting, we
+compute the standard scaled dot-product scores (as defined in Section 2):
+Sij = QiK⊤ j√ d ∈ RBM×BN (1)
+and extract the maximum score:
+s(i,j) max = max p,q [Sij]pq (2)
+We select the top-k blocks per query using thresholds calibrated per (layer, head, position). Un-
+like SpargeAttention, which skips blocks whose post-softmax contributions become numerically
+negligible after exponential scaling, BSFA targets a fixed number of retained blocks for consistent
+workload across inputs. We gate each block by comparing s(i,j) max against T (k) ℓ,h,i (Figure 2b). If below,
+the block is skipped entirely: values are not loaded, the PV multiplication is not performed, and
+running statistics are not updated. The threshold parameterization over (ℓ, h, i, k) captures attention’s
+empirical heterogeneity across layers (local in lower, sink-attentive in deeper), heads (local vs. global
+specialists), and positions [Xiao et al., 2024]. Diagonal blocks bypass the gate (Figure 2b, orange) to
+preserve causal correctness and local context.
+4.2 Threshold Calibration
+A key observation underlying our approach is that attention patterns remain relatively consistent
+across different inputs for a given model, allowing offline calibration on a small dataset. The
+procedure is simple: for each query position, we sort off-diagonal blocks by their maximum scores
+and select the threshold that retains exactly the top-k blocks, averaging across calibration samples for
+robustness. We store thresholds per layer, head, and position (T ∈ RL×H×⌈Nmax/BM⌉), with multiple
+sparsity levels enabling dynamic accuracy-speed trade-offs at deployment without recalibration (see
+Appendix B.3 for details).
+4.3 Complexity Analysis
+By skipping blocks with low maximum scores, BSFA eliminates substantial computation and memory
+traffic. For each skipped block, we avoid:
+Compute operations: The dominant saving comes from skipping the PV multiplication, which
+requires 2BMBNd FLOPs per block, the same cost as the QK computation. We also skip exponential
+computations for softmax (BMBN operations), running statistics updates (O(BMd) operations), and
+normalizer maintenance (O(BMBN) operations).
+Memory bandwidth: We avoid loading value blocks from HBM, saving BNd elements per skipped
+block. Since keys and values are the same size, this represents exactly 50% of the key-value memory
+traffic.
+The overhead of computing block maxima and threshold comparisons is negligible compared to the
+tensor operations we skip.
+5
+
+4.4 Algorithm and Implementation
+Algorithm 1 presents our block sparse Flash Attention for the causal prefill case. The modification
+to standard FlashAttention is minimal: we add a gating check after computing each score block
+but before loading values. The integration requires only a conditional branch in the existing kernel:
+if s(i,j) max < T (k) ℓ,h,i (where the threshold is specific to layer ℓ, head h, and position i), we skip value
+loading and all subsequent operations for that block. Skipped blocks do not participate in the running
+statistics (mi, ℓi,Oi) maintained by the streaming softmax algorithm.
+Algorithm 1 Block Sparse Flash Attention (simplified for single query block i, causal)
+1: Input: Query block Qi ∈ RBM×d, Key blocks {Kj}, Value blocks {Vj}, Thresholds T (k) ℓ,h,i
+2: Initialize: mi = −∞ · 1BM , ℓi = 0BM , ˜Oi = 0BM×d {un-scaled accumulator}
+3: Load Qi from HBM to SRAM
+4: for each key/value block j = 0, . . . , i − 1 do
+5: Load Kj from HBM to SRAM
+6: Compute scores: Sij = QiK⊤ j / √ d {in SRAM}
+7: Compute block maximum: s(i,j) max = max(Sij)
+8: if s(i,j) max > T (k) ℓ,h,i then
+9: Update row-wise max: mnew i = max(mi, rowmax(Sij))
+10: Compute ˜Pij = exp(Sij − mnew i ) {stable softmax}
+11: Load Vj from HBM to SRAM
+12: Rescale accumulator: ˜Oi ← ˜Oi · diag(exp(mi − mnew i ))
+13: Update un-scaled output: ˜Oi ← ˜Oi + ˜PijVj
+14: Update normalizer: ℓi ← ℓi · exp(mi − mnew i ) + rowsum( ˜Pij)
+15: mi ← mnew i
+16: end if
+17: end for
+18: Process diagonal block j = i with causal mask applied to Sii {always process, no gating}
+19: Finalize: Oi ← ˜Oi ⊘ ℓi {final scaling, element-wise division}
+20: Store Li = mi + log(ℓi) {logsumexp for backward pass}
+21: Return: Oi
+5 Experimental Evaluation
+We evaluate Block Sparse Flash Attention (BSFA) on diverse long-context benchmarks to demonstrate
+its effectiveness in reducing prefill latency while maintaining model quality. Our experiments span
+multiple sequence lengths, two language-model architectures, three GPU architectures, and five
+recent sparse-attention baselines.
+5.1 Experimental Setup
+Hardware and implementation. Our primary experiments are conducted on NVIDIA A100
+80GB GPUs with CUDA 12.1. We implemented BSFA as a custom CUDA kernel extending
+FlashAttention 2 [Dao, 2023], with block dimensions BM = 128 and BN = 64 optimized for A100’s
+tensor cores. The kernel modifications add threshold-based gating logic with minimal overhead.
+BSFA uses FP16 precision throughout, maintaining numerical fidelity while achieving speedups
+through selective computation. To verify generality, we additionally evaluate on RTX A6000 (Ampere,
+lower memory bandwidth) and on H100 with a Hopper-compatible kernel port. Details are deferred
+to the generality discussion in §5 and Appendix A.3. Our complete implementation is available
+at https://github.com/Danielohayon/Block-Sparse-Flash-Attention, and all reported
+results are fully reproducible using the provided scripts.
+Models and datasets. We primarily evaluate on Llama-3.1-8B-Instruct [Grattafiori et al., 2024],
+supplementing with cross-model evaluation on Qwen2.5-7B-Instruct [Team, 2025] (28 layers, 28
+heads, 4 KV heads, GQA-7) to verify that the method generalizes to a different architecture. We
+6
+
+use three benchmarks. LongBench [Bai et al., 2024] is a real-world long-document understanding
+benchmark spanning multiple domains. We report accuracy on the full 27-task benchmark (∼4,750
+samples) and TTFT on two subsets, the 10 longest narrativeqa samples (∼65K tokens each) and a
+mixed-length subset of 160 samples spanning 295–65,461 tokens for the variable-length analysis.
+RULER [Hsieh et al., 2024] provides synthetic tasks testing precise retrieval and reasoning over long
+contexts (32K, 64K, 128K tokens). Needle-in-a-Haystack provides targeted retrieval at 64K.
+Crucially, the calibration and evaluation datasets are disjoint across task categories. RULER contains
+multiple task categories (Retrieval, Multi-hop Tracing, Aggregation, Question Answering, etc.),
+which we split into two groups. For threshold calibration, we use 16 samples from the first group of
+categories. For RULER latency measurement, we select samples per sequence length exclusively
+from the held-out categories not used during calibration, ensuring our speedup measurements reflect
+generalization to unseen task types. TTFT exhibits low variance across samples of similar length,
+making 10 samples sufficient for reliable timing in our primary measurements. Per-experiment
+sample counts are noted in their respective tables. We use the same RULER-calibrated thresholds for
+our LongBench evaluation (Table 1), demonstrating strong cross-dataset generalization without any
+dataset-specific tuning. For accuracy evaluation, we test the full RULER and LongBench benchmarks
+using the lm-evaluation-harness framework [Gao et al., 2024a].
+Baselines. Our exact-attention reference is Dense FlashAttention-2 [Dao, 2023] (we use FA-2
+since FA-3 is optimized for Hopper and not available on A100). On the sparse-attention side we
+evaluate SpargeAttention [Zhang et al., 2025], MInference [Jiang et al., 2024], FlexPrefill [Lai et al.,
+2025], XAttention [Xu et al., 2025], and BLASST [Yuan et al., 2025], all described in Section 3.
+We follow each method’s recommended configuration and sweep their natural accuracy-speed knobs
+(SpargeAttention’s τ, FlexPrefill’s γ, BLASST’s sparsity target). Since BLASST has no A100 release,
+we run it against their public H100 release. We additionally include a Sliding Window baseline at
+the same block budget as BSFA, to confirm content-aware selection does not simply collapse to a
+local pattern. Method-specific implementation choices (kernel selection, dtype constraints, and other
+artifact-specific notes) are documented in Appendix A.5.
+Metrics. We measure three quantities. End-to-end TTFT is the wall-clock prefill time, averaged
+over 10 runs after warmup. Attention-kernel-only TTFT isolates the attention call via CUDA-event
+timing around the kernel boundary, allowing us to disambiguate kernel-level speedup from end-to-end
+speedup that includes work BSFA cannot accelerate (Q/K/V/O projections, RoPE, GQA expansion,
+MLP, the LM head). Task accuracy is evaluated using lm-evaluation-harness [Gao et al., 2024a]. We
+additionally validate threshold effectiveness by comparing predicted versus measured block density.
+For query block i,
+ρi = min(k, i) + 1 i + 1 , (3)
+where k is the number of retained off-diagonal blocks and +1 accounts for the always-retained
+diagonal block. Measured density is the actual fraction retained on validation data. We measure both
+accuracy and latency on the same sequence lengths and samples for each sparsity configuration.
+5.2 Main Results
+LongBench accuracy and speedup. Table 1 presents the head-to-head comparison. BSFA’s k slider
+exposes a flexible operating range from 1.08×/−0.5% (k=128) to 1.16×/−2.1% (k=32), all served
+from a single calibrated threshold tensor. MInference operates at a fixed point (1.17×/−0.45%)
+chosen offline by pattern search, with no accuracy-speed knob and a per-task spread from −6.0%
+on hotpotqa to +9.3% on passage_count, plus a pre-attention overhead regression to 0.17× at <4K
+(Table 2). XAttention reaches 1.16× at −0.7% with a milder overhead floor (0.85× at < 4K).
+BLASST trades accuracy more aggressively at matched speedup, reaching 1.11× at 50% sparsity but
+losing 2.5% versus BSFA k=64 at 1.13× with only 1.1% loss. SpargeAttention loses at least 10.9%
+and FlexPrefill at its best-quality γ=0.99 still loses 3.3% at 1.06×, neither reaching the 99%-accuracy
+band. The sliding-window baseline at the same block budget collapses to ≤21% accuracy, confirming
+that content-aware selection is essential.
+Variable-length analysis. Table 2 reports per-bucket TTFT on the mixed-length subset. Pre-
+attention selection methods incur a fixed overhead per call and regress on shorter contexts (MInference
+7
+
+Table 1: Main results on LongBench (Llama-3.1-8B). Accuracy is on the full 27-task benchmark
+(∼4,750 samples) via lm-evaluation-harness, and speedup is end-to-end TTFT on the 10 longest
+narrativeqa samples (∼65K tokens each). All methods on A100 unless marked ⋆ (H100, since
+BLASST has no public A100 implementation). Sliding Window does not run as a sparse-attention
+kernel against the same baseline, so we report accuracy only. Bracketed numbers show relative
+degradation from the dense baseline.
+Method Param. Accuracy ↑ Speedup ↑
+Dense FlashAttention-2 All 40.24% 1.00×
+BSFA
+k=32 39.39% (-2.1%) 1.16×
+k=64 39.78% (-1.1%) 1.13×
+k=96 39.88% (-0.9%) 1.10×
+k=128 40.03% (-0.5%) 1.08×
+SpargeAttention
+τ=0.4 30.06% (-25.3%) 1.09×
+τ=0.5 33.11% (-17.7%) 1.02×
+τ=0.6 35.87% (-10.9%) 0.98×
+MInference default 40.06% (-0.45%) 1.17×
+FlexPrefill γ=0.9 35.11% (-12.8%) 1.59× γ=0.99 38.90% (-3.3%) 1.06×
+XAttention default 39.95% (-0.7%) 1.16×
+BLASST⋆ 50% 39.23% (-2.5%) 1.11× 70% 36.40% (-9.5%) 1.16×
+Sliding Window 64 (4,096 tokens) 13.43% (-66.6%) — 96 (6,144 tokens) 20.29% (-49.6%) —
+Table 2: End-to-end TTFT speedup on a LongBench mixed-length subset (160 samples spanning
+295–65,461 tokens), broken down by sequence-length bucket. Speedup is reported against dense
+FlashAttention-2 within each bucket. Accuracy column is the full 27-task LongBench score from
+Table 1, repeated here for ease of speedup-vs-accuracy correlation. Llama-3.1-8B on A100 unless
+marked ⋆ (H100). SpargeAttention was not measured on this subset. Bold cells highlight regressions
+below dense (<1.00×).
+Method Param. Accuracy ↑ <4K 4–8K 8–16K 16–32K 32–65K
+Dense FlashAttention-2 All 40.24% 1.00× 1.00× 1.00× 1.00× 1.00×
+BSFA k=64 39.78% (-1.1%) 0.96× 0.97× 1.01× 1.05× 1.19×
+MInference default 40.06% (-0.45%) 0.17× 0.31× 0.48× 0.58× 0.99×
+FlexPrefill γ=0.9 35.11% (-12.8%) 0.71× 0.90× 1.05× 1.18× 1.59× γ=0.99 38.90% (-3.3%) 0.69× 0.80× 0.93× 0.99× 1.12×
+XAttention default 39.95% (-0.7%) 0.85× 0.90× 0.97× 1.01× 1.09×
+BLASST⋆ 50% 39.23% (-2.5%) 0.97× 1.01× 1.03× 1.06× 1.08× 70% 36.40% (-9.5%) 1.00× 1.02× 1.05× 1.09× 1.11×
+0.17× below 4K, FlexPrefill γ=0.99 0.69×, XAttention 0.85×). BSFA’s gate is one block-max
+comparison inline in the FA-2 kernel with essentially no overhead, mildly negative (∼0.96×) below
+8K and positive at ≥8K. BLASST on H100 is Hopper-only and loses more accuracy at matched
+sparsity (Table 1).
+RULER 64K and the full sweep. BSFA’s k provides a continuous accuracy-speedup knob. Figure 1
+traces this curve against SpargeAttention at RULER 32K, 64K, and 128K, with BSFA outperforming
+SpargeAttention’s full sweep at every context length. The same calibrated thresholds let BSFA
+cover the high-accuracy regime on LongBench (k=96 at 1.10×/99.1%, Table 1), an operating point
+FlexPrefill (−3.3%) and BLASST (−2.5%) cannot reach at any evaluated configuration. At more
+aggressive sparsity, BSFA’s k=192 on RULER 64K is competitive in speedup with MInference,
+FlexPrefill at γ=0.99, and BLASST 50% on H100 (full comparison in Appendix Table 7).
+8
+
+Attention-only versus end-to-end speedup. End-to-end TTFT includes work BSFA cannot accel-
+erate, such as Q/K/V/O projections, RoPE, GQA expansion, MLP, and the LM head. Table 3 isolates
+the attention kernel via CUDA-event timing around the kernel boundary. At RULER 64K k=192,
+the attention kernel itself is 1.38× faster, and amortizes to 1.13× over the full forward pass. The
+kernel-only number is the apples-to-apples FlashAttention-replacement metric, while the end-to-end
+number is what users observe when BSFA is dropped into a full inference pipeline.
+Table 3: Attention-kernel-only versus end-to-end speedup at RULER 64K (BSFA, Llama-3.1-8B,
+A100). Accuracy is on RULER 64K with relative degradation from dense in brackets. Kernel-only
+timing isolates the attention call from work BSFA cannot accelerate (Q/K/V/O projections, RoPE,
+GQA expansion, MLP, the LM head).
+Param. Accuracy ↑ E2E Speedup ↑ Attn-only Speedup ↑
+SDPA 84.96% 1.00× 1.00×
+k=192 83.08% (-2.2%) 1.13× 1.38×
+k=256 83.39% (-1.8%) 1.09× 1.30×
+k=384 84.24% (-0.8%) 1.05× 1.19×
+Figure 3: Accuracy vs. Time-to-First-Token (TTFT) speedup on the 64K Needle-in-a-Haystack
+Single-key task. BSFA retains 99% of baseline accuracy at k=32 with a 1.24× speedup, exploiting
+that retrieval concentrates signal in few blocks. SpargeAttention is shown as a multi-operating-
+point reference. The remaining baselines (MInference, FlexPrefill, XAttention, BLASST) were not
+evaluated on this task and are compared on LongBench in Tables 1–2.
+Task-adaptive sparsity (Needle-in-a-Haystack). BSFA’s content-aware sparsity particularly excels
+at targeted retrieval. Figure 3 presents the 64K Needle-in-a-Haystack Single-key task, where BSFA
+maintains 99% of baseline accuracy with only k=32 blocks at 1.24× speedup, a much smaller block
+budget than the high-accuracy LongBench operating points (k≥96) in Table 1. The disparity is task-
+adaptive. Needle-finding concentrates critical information in a few specific locations that exact-score
+gating reliably identifies, while haystack distractors receive uniformly low scores. Tasks requiring
+broader context (summarization, multi-hop reasoning) need more blocks to capture distributed
+information.
+Table 4: BSFA on additional GPU architectures
+(Llama-3.1-8B). A6000 reuses A100-calibrated
+thresholds without recalibration on RULER 64K.
+H100 uses a Hopper-compatible kernel against an
+FA-2-style baseline on LongBench longest-10.
+GPU k=32 k=64 k=128
+A6000 1.31× 1.28× 1.23×
+H100 1.25× 1.21× 1.12×
+Table 5: BSFA on Qwen2.5-7B (A100, GQA-
+7, 28L/28H/4 KV-heads, separately calibrated
+thresholds). Accuracy is on full LongBench, and
+speedup is end-to-end TTFT on RULER 64K.
+Param. Accuracy ↑ Speedup ↑
+Dense FA-2 34.05% 1.00×
+k=16 33.17% (-2.6%) 1.17×
+k=32 33.80% (-0.7%) 1.18×
+k=64 34.06% (+0.0%) 1.18×
+Generalization across hardware, models, and datasets. Tables 4 and 5 confirm BSFA transfers
+to A6000 (with A100-calibrated thresholds reused without recalibration), to H100 (FA-2-style port),
+and to Qwen2.5-7B (matching its dense LongBench baseline at k=64). RULER-calibrated thresholds
+9
+
+also drive our LongBench results (Table 1, including the ∼12% Chinese portion), with measured
+density tracking Eq. 3 (std ≤ 0.06, Appendix Table 6). Across these benchmarks, BSFA uniquely
+satisfies both targets, ≥99% LongBench accuracy and ≥0.96× end-to-end speedup at every length
+bucket. MInference, FlexPrefill, and XAttention regress on contexts below 16K, and BLASST loses
+more accuracy at matched sparsity.
+Limitations and conclusion. BSFA targets prefill (decode is complementary [Zhang et al., 2023,
+Xiao et al., 2024]) and extends FA-2, leaving FA-3 integration to future work. BSFA is a training-free
+FA-2 replacement using calibrated per-(layer,head,position) thresholds on exact scores, validated
+across datasets, languages, models (Llama-3.1, Qwen2.5), and GPUs (A100, A6000, H100).
+Acknowledgments and Disclosure of Funding
+We thank the anonymous reviewers for their feedback and Habana Labs (Intel) for their support
+during the early stages of this work. This research was supported by the Israel Science Foundation
+(grant no. 1449/23) and the Pazy Research Foundation.
+References
+Josh Achiam et al. GPT-4 technical report, 2023. URL https://arxiv.org/abs/2303.08774.
+Josh Alman and Zhao Song. Fast attention requires bounded entries, 2023. URL https://arxiv.
+org/abs/2302.13214.
+Josh Alman and Hantao Yu. Fundamental limitations on subquadratic alternatives to transformers,
+2024. URL https://arxiv.org/abs/2410.04271.
+Yushi Bai, Xin Lv, Jiajie Zhang, Hongchang Lyu, Jiankai Tang, Zhidian Huang, Zhengxiao Du,
+Xiao Liu, Aohan Zeng, Lei Hou, Yuxiao Dong, Jie Tang, and Juanzi Li. LongBench: A bilingual,
+multitask benchmark for long context understanding, 2024. URL https://arxiv.org/abs/
+2308.14508.
+Iz Beltagy, Matthew E. Peters, and Arman Cohan. Longformer: The long-document transformer,
+2020. URL https://arxiv.org/abs/2004.05150.
+Sebastian Borgeaud et al. Improving language models by retrieving from trillions of tokens, 2022.
+URL https://arxiv.org/abs/2112.04426.
+Tom B. Brown et al. Language models are few-shot learners, 2020. URL https://arxiv.org/
+abs/2005.14165.
+Rewon Child, Scott Gray, Alec Radford, and Ilya Sutskever. Generating long sequences with sparse
+transformers, 2019. URL https://arxiv.org/abs/1904.10509.
+Krzysztof Choromanski, Valerii Likhosherstov, David Dohan, Xingyou Song, Andreea Gane, Tamas
+Sarlos, Peter Hawkins, Jared Davis, Afroz Mohiuddin, Lukasz Kaiser, David Belanger, Lucy
+Colwell, and Adrian Weller. Rethinking attention with performers, 2020. URL https://arxiv.
+org/abs/2009.14794.
+Tri Dao. FlashAttention-2: Faster attention with better parallelism and work partitioning, 2023. URL
+https://arxiv.org/abs/2307.08691.
+Tri Dao, Daniel Y. Fu, Stefano Ermon, Atri Rudra, and Christopher Ré. FlashAttention: Fast and
+memory-efficient exact attention with IO-awareness, 2022. URL https://arxiv.org/abs/
+2205.14135.
+Yihe Dong, Jean-Baptiste Cordonnier, and Andreas Loukas. Attention is not all you need: Pure
+attention loses rank doubly exponentially with depth, 2021. URL https://arxiv.org/abs/
+2103.03404.
+10
+
+Leo Gao, Jonathan Tow, Baber Abbasi, Stella Biderman, Sid Black, Anthony DiPofi, Charles Foster,
+Laurence Golding, Jeffrey Hsu, Alain Le Noac’h, Haonan Li, Kyle McDonell, Niklas Muennighoff,
+Chris Ociepa, Jason Phang, Laria Reynolds, Hailey Schoelkopf, Aviya Skowron, Lintang Sutawika,
+Eric Tang, Anish Thite, Ben Wang, Kevin Wang, and Andy Zou. The language model evaluation
+harness, 2024a. URL https://zenodo.org/records/12608602.
+Yizhao Gao, Zhichen Zeng, Dayou Du, Shijie Cao, Hayden Kwok-Hay So, Ting Cao, Fan Yang,
+and Mao Yang. SeerAttention: Learning intrinsic sparse attention in your LLMs, 2024b. URL
+https://arxiv.org/abs/2410.13276.
+Aaron Grattafiori et al. The Llama 3 herd of models, 2024. URL https://arxiv.org/abs/2407.
+21783.
+Ankit Gupta, Guy Dar, Shaya Goodman, David Ciprut, and Jonathan Berant. Memory-efficient
+transformers via top-k attention, 2021. URL https://arxiv.org/abs/2106.06899.
+Cheng-Ping Hsieh, Simeng Sun, Samuel Kriman, Shantanu Acharya, Dima Rekesh, Fei Jia, Yang
+Zhang, and Boris Ginsburg. RULER: What’s the real context size of your long-context language
+models?, 2024. URL https://arxiv.org/abs/2404.06654.
+Simon Jegou and Maximilian Jeblick. KVzap: Fast, adaptive, and faithful KV cache pruning, 2026.
+URL https://arxiv.org/abs/2601.07891.
+Huiqiang Jiang, Yucheng Li, Chengruidong Zhang, Qianhui Wu, Xufang Luo, Surin Ahn, Zhenhua
+Han, Amir H. Abdi, Dongsheng Li, Chin-Yew Lin, Yuqing Yang, and Lili Qiu. MInference
+1.0: Accelerating pre-filling for long-context LLMs via dynamic sparse attention, 2024. URL
+https://arxiv.org/abs/2407.02490.
+Jang-Hyun Kim, Jinuk Kim, Sangwoo Kwon, Jae W. Lee, Sangdoo Yun, and Hyun Oh Song.
+KVzip: Query-agnostic KV cache compression with context reconstruction, 2025. URL https:
+//arxiv.org/abs/2505.23416.
+Nikita Kitaev, Łukasz Kaiser, and Anselm Levskaya. Reformer: The efficient transformer, 2020.
+URL https://arxiv.org/abs/2001.04451.
+Takeshi Kojima, Shixiang Shane Gu, Machel Reid, Yutaka Matsuo, and Yusuke Iwasawa. Large
+language models are zero-shot reasoners, 2022. URL https://arxiv.org/abs/2205.11916.
+Xunhao Lai, Jianqiao Lu, Yao Luo, Yiyuan Ma, and Xun Zhou. FlexPrefill: A context-aware sparse
+attention mechanism for efficient long-sequence inference, 2025. URL https://arxiv.org/
+abs/2502.20766.
+Patrick Lewis, Ethan Perez, Aleksandra Piktus, Fabio Petroni, Vladimir Karpukhin, Naman Goyal,
+Heinrich Küttler, Mike Lewis, Wen tau Yih, Tim Rocktäschel, Sebastian Riedel, and Douwe
+Kiela. Retrieval-augmented generation for knowledge-intensive NLP tasks, 2020. URL https:
+//arxiv.org/abs/2005.11401.
+Chao Lou, Zixia Jia, Zilong Zheng, and Kewei Tu. Sparser is faster and less is more: Efficient sparse
+attention for long-range transformers, 2024. URL https://arxiv.org/abs/2406.16747.
+Aurko Roy, Mohammad Saffar, Ashish Vaswani, and David Grangier. Efficient content-based sparse
+attention with routing transformers, 2020. URL https://arxiv.org/abs/2003.05997.
+Thiziri Nait Saada, Alireza Naderi, and Jared Tanner. Mind the gap: a spectral analysis of rank
+collapse and signal propagation in attention layers. In Forty-second International Conference on
+Machine Learning, 2025. URL https://openreview.net/forum?id=sRKtbGsebH.
+Jiaming Tang, Yilong Zhao, Kan Zhu, Guangxuan Xiao, Baris Kasikci, and Song Han. Quest:
+Query-aware sparsity for efficient long-context LLM inference, 2024. URL https://arxiv.
+org/abs/2406.10774.
+Qwen Team. Qwen2.5 technical report, 2025. URL https://arxiv.org/abs/2412.15115.
+Hugo Touvron et al. LLaMA: Open and efficient foundation language models, 2023. URL https:
+//arxiv.org/abs/2302.13971.
+11
+
+Ashish Vaswani, Noam Shazeer, Niki Parmar, Jakob Uszkoreit, Llion Jones, Aidan N. Gomez, Lukasz
+Kaiser, and Illia Polosukhin. Attention is all you need, 2017. URL https://arxiv.org/abs/
+1706.03762.
+Jason Wei, Xuezhi Wang, Dale Schuurmans, Maarten Bosma, Brian Ichter, Fei Xia, Ed H. Chi,
+Quoc V. Le, and Denny Zhou. Chain-of-thought prompting elicits reasoning in large language
+models, 2022. URL https://arxiv.org/abs/2201.11903.
+Jeffrey Willette, Heejun Lee, and Sung Ju Hwang. Delta attention: Fast and accurate sparse attention
+inference by delta correction. In Advances in Neural Information Processing Systems (NeurIPS),
+December 2025. URL https://arxiv.org/abs/2505.11254.
+Guangxuan Xiao, Yuandong Tian, Beidi Chen, Song Han, and Mike Lewis. Efficient streaming
+language models with attention sinks, 2024. URL https://arxiv.org/abs/2309.17453.
+Yunyang Xiong, Zhanpeng Zeng, Rudrasis Chakraborty, Mingxing Tan, Glenn Fung, Yin Li, and
+Vikas Singh. Nyströmformer: A Nyström-based algorithm for approximating self-attention, 2021.
+URL https://arxiv.org/abs/2102.03902.
+Ruyi Xu, Guangxuan Xiao, Haofeng Huang, Junxian Guo, and Song Han. XAttention: Block sparse
+attention with antidiagonal scoring, 2025. URL https://arxiv.org/abs/2503.16428.
+Jiayi Yuan, Cameron Shinn, Kai Xu, Jingze Cui, George Klimiashvili, Guangxuan Xiao, Perkz
+Zheng, Bo Li, Yuxin Zhou, Zhouhai Ye, Weijie You, Tian Zheng, Dominic Brown, Pengbo
+Wang, Richard Cai, Julien Demouth, John D. Owens, Xia Hu, Song Han, Timmy Liu, and Huizi
+Mao. BLASST: Dynamic blocked attention sparsity via softmax thresholding, 2025. URL
+https://arxiv.org/abs/2512.12087.
+Jintao Zhang, Chendong Xiang, Haofeng Huang, Jia Wei, Haocheng Xi, Jun Zhu, and Jianfei Chen.
+SpargeAttention: Accurate and training-free sparse attention accelerating any model inference,
+2025. URL https://arxiv.org/abs/2502.18137.
+Zhenyu Zhang, Ying Sheng, Tianyi Zhou, Tianlong Chen, Lianmin Zheng, Ruisi Cai, Zhao Song,
+Yuandong Tian, Christopher Ré, Clark Barrett, Zhangyang Wang, and Beidi Chen. H2O: Heavy-
+hitter oracle for efficient generative inference of large language models, 2023. URL https:
+//arxiv.org/abs/2306.14048.
+Nicolas Zucchet, Francesco d’Angelo, Andrew K. Lampinen, and Stephanie C. Y. Chan. The
+emergence of sparse attention: impact of data distribution and benefits of repetition, 2025. URL
+https://arxiv.org/abs/2505.17863.
+A Additional Experimental Results
+A.1 Full RULER Results
+Table 6 reports accuracy, predicted/measured block density, and end-to-end TTFT speedup for BSFA,
+SpargeAttention, and Dense FlashAttention-2 across all three RULER lengths (32K, 64K, 128K). The
+64K speedup column is the source for the BSFA and Sparge τ=0.5 rows in Table 7. The Pred./Meas.
+Density columns validate the threshold calibration: measured densities track predictions (Eq. 3) with
+standard deviation ≤ 0.06 across all configurations and lengths.
+A.2 RULER 64K Speedup, All Methods
+Table 7 reports end-to-end TTFT speedup at the canonical RULER 64K cross-section across all
+methods. RULER accuracy and density are reported in Appendix Table 6 for BSFA and SpargeAtten-
+tion. The new sparse-attention baselines (MInference, FlexPrefill, BLASST) were not evaluated for
+RULER accuracy in our experiments.
+12
+
+Table 6: Full RULER results across multiple sparsity levels. Accuracy column shows absolute
+accuracy with relative degradation from baseline in brackets. Pred./Meas. Density shows predicted
+(Eq. 3) vs. measured density during inference (predicted/measured±std). Speedup is end-to-end
+TTFT vs. dense FlashAttention-2 on the same samples.
+Seq Length Method Sparsity Param. Accuracy ↑ Pred./Meas. Density Speedup ↑
+32K
+Dense FlashAttention-2 All 85.98% 1.00 1.00×
+BSFA
+k=64 84.94% (-1.2%) 0.24/0.28±0.04 1.07×
+k=96 85.52% (-0.5%) 0.35/0.38±0.05 1.04×
+k=128 86.00% (+0.0%) 0.45/0.47±0.05 1.03×
+k=192 86.42% (+0.5%) 0.62/0.62±0.05 1.00×
+SpargeAttention
+τ=0.6 75.62% (-12.1%) - 0.91×
+τ=0.75 85.83% (-0.2%) - 0.88×
+τ=0.85 86.18% (+0.2%) - 0.87×
+64K
+Dense FlashAttention-2 All 84.96% 1.00 1.00×
+BSFA
+k=192 83.08% (-2.2%) 0.35/0.36±0.05 1.13×
+k=256 83.39% (-1.8%) 0.44/0.45±0.05 1.09×
+k=384 84.24% (-0.8%) 0.62/0.61±0.05 1.05×
+SpargeAttention
+τ=0.3 66.04% (-22.3%) - 1.19×
+τ=0.4 75.07% (-11.6%) - 1.10×
+τ=0.5 83.03% (-2.3%) - 1.03×
+128K
+Dense FlashAttention-2 All 76.79% 1.00 1.00×
+BSFA
+k=512 73.71% (-4.0%) 0.44/0.44±0.06 1.16×
+k=768 75.75% (-1.4%) 0.61/0.61±0.05 1.11×
+k=1024 76.54% (-0.3%) 0.76/0.74±0.05 1.06×
+SpargeAttention
+τ=0.5 70.68% (-8.0%) - 1.17×
+τ=0.6 75.28% (-2.0%) - 1.09×
+τ=0.7 75.42% (-1.8%) - 1.05×
+Table 7: End-to-end TTFT speedup on RULER 64K (Llama-3.1-8B). All methods on A100 unless
+marked ⋆ (H100). XAttention was not measured on RULER.
+Method Param. Speedup ↑
+Dense FA-2 All 1.00×
+BSFA
+k=192 1.13×
+k=256 1.09×
+k=384 1.05×
+SpargeAttention τ=0.5 1.03×
+MInference default 1.15×
+FlexPrefill γ=0.9 1.70× γ=0.99 1.14×
+BLASST⋆ 50% 1.14× 70% 1.17×
+A.3 Extra Hardware Setup Details
+A6000. The A6000 (GA102, SM 8.6) provides ∼ 768 GB/s of memory bandwidth versus ∼
+2,039 GB/s on the A100 (GA100, SM 8.0), with FP16 tensor-core throughput also lower (76 vs.
+312 TFLOPS). To run on SM 8.6, the kernel was rebuilt with FLASH_ATTN_CUDA_ARCHS="8.6".
+Crucially, we reuse the threshold tensor calibrated on A100 with no recalibration. Speedups in main
+Table 4 are measured on RULER 64K with 50 samples.
+H100. We port BSFA to H100 (Hopper, SM 90) using block dimensions BM = 128, BN = 224
+to match Hopper’s memory hierarchy, with the threshold tensor recalibrated for the new block size.
+We have implemented BSFA on H100 on top of the same attention algorithm used by FA2. BSFA’s
+porting into FA-3 is left to future work. Speedups in main Table 4 are measured on LongBench
+longest-10 narrativeqa samples (∼65K tokens each).
+13
+
+A.4 Qwen2.5-7B Details
+We evaluate on Qwen2.5-7B-Instruct [Team, 2025] with 28 layers, 28 attention heads, 4 KV heads
+(GQA-7), and head dimension 128. The threshold tensor stores three sparsity levels (k ∈ {16, 32, 64})
+and totals 2.3 MB. Main Table 5 reports the resulting LongBench accuracy and RULER 64K speedup.
+A.5 Baseline Implementation Details
+We document method-specific implementation choices for the sparse-attention baselines.
+SpargeAttention. We use the spas_sage_attn_meansim_topk_cuda A100 kernel, which com-
+bines sparsity with INT8 Q/K quantization. The quantization is orthogonal to our FP16 selective
+computation. We reached out to the authors to verify our results but received no response.
+XAttention. We use the hardcoded LLaMA-3.1-8B thresholds in their
+eval/LongBench/ratio.py. The DP optimizer described in their §2.3 is not in the released code
+(their GitHub issue #19).
+FlexPrefill. FlexPrefill requires bf16, so its TTFT is reported against a dtype-matched bf16 dense
+baseline.
+B Background Details
+B.1 Scaled Dot-Product Attention
+Transformers use multi-head scaled dot-product attention to process sequences of tokens [Vaswani
+et al., 2017]. Given a sequence of N tokens with model dimension dmodel, the input X ∈ RN×dmodel is
+projected into H attention heads, each with dimension d = dmodel/H. For each head h:
+Q(h) = XW(h) Q ∈ RN×d (queries) (4)
+K(h) = XW(h) K ∈ RN×d (keys) (5)
+V(h) = XW(h) V ∈ RN×d (values) (6)
+where W(h) Q ,W(h) K ,W(h) V ∈ Rdmodel×d are learned projection matrices. The attention output for each
+head is:
+Attention(h)(Q(h),K(h),V(h)) =
+softmax
+(Q(h)(K(h))⊤
+√
+d
+)
+| {z }
+P(h)∈RN×N
+V(h) (7)
+The outputs from all heads are concatenated (yielding dimension dmodel = H · d) and then passed
+through a final linear projection WO ∈ Rdmodel×dmodel to mix information across heads. For simplicity
+of notation, we omit positional encodings (e.g., RoPE) and focus on a single head in subsequent
+discussions, dropping the superscript (h).
+In standard implementations, the projection matrices WQ, WK, WV are applied to the full dmodel-
+dimensional input before splitting into heads. The computational costs are:
+• Linear projections: O(Nd2 model) FLOPs total for all Q, K, V projections across all heads.
+• Score computation (QK): O(N 2d) FLOPs per head, O(N 2dmodel) total.
+• Softmax normalization: O(N 2) operations per head, O(N 2H) total.
+• Value aggregation (PV): O(N 2d) FLOPs per head, O(N 2dmodel) total.
+• Output projection: O(Nd2 model) FLOPs.
+14
+
+For long sequences where N ≫ dmodel, the operations quadratic in N dominate: both the QK
+score computation and PV aggregation scale as O(N 2dmodel) while the linear projections scale as
+O(Nd2 model). For example, in Llama-3.1-8B with dmodel = 4096 (d = 128, H = 32), processing
+a sequence of N = 128K tokens requires N 2dmodel ≈ 6.7 × 1013 operations for each of QK and
+PV, while the linear projections require only Nd2 model ≈ 2.1 × 1012 operations, yielding a ratio of
+approximately 32:1. Therefore, optimizing attention for long contexts primarily requires addressing
+the O(N 2d) complexity of the QK and PV operations.
+Beyond computational complexity, memory becomes an equally critical bottleneck. Materializing
+the full N × N attention matrix P requires O(N 2) memory, which becomes prohibitive for long
+sequences. For instance, storing the attention scores for our 128K example would require over 16
+billion elements per head, consuming 32GB in FP16 precision for a single head alone.
+B.2 FlashAttention-2: Tiled Computation
+FlashAttention-2 [Dao, 2023] computes exact attention without materializing the full N × N score
+matrix by using a tiled algorithm with online softmax. The key insight is to partition the computation
+into blocks and maintain running statistics that allow incremental updates. The algorithm leverages
+the GPU memory hierarchy, keeping intermediate results in fast on-chip SRAM (Static RAM) while
+streaming data from slower but larger HBM (High Bandwidth Memory).
+The algorithm partitions the query sequence into MQ = ⌈N/BM⌉ blocks of size BM and the
+key/value sequences into MKV = ⌈N/BN⌉ blocks of size BN . Each query block Qi ∈ RBM×d
+(for i = 0, . . . , MQ − 1) processes all key blocks Kj ∈ RBN×d and corresponding value blocks
+Vj ∈ RBN×d (for j = 0, . . . , MKV − 1) in sequence.
+The key algorithmic innovation is the use of online softmax with incremental updates. Instead of
+computing and storing the full attention matrix, FlashAttention processes one block at a time and
+maintains running statistics (maximum values and normalizers) that are updated as each new block
+is processed. Conceptually, for each query block Qi, the algorithm: (1) loads Qi from HBM to
+on-chip memory (shared SRAM and registers) where it remains throughout processing, (2) streams
+key blocks Kj from HBM one at a time, (3) computes attention scores Sij = QiK⊤ j / √ d using
+tensor cores, with score tiles kept on-chip, (4) updates running statistics (maximum values and
+normalizers) which are also maintained on-chip, (5) loads the corresponding value block Vj and
+accumulates the weighted output in on-chip memory, and (6) rescales the accumulated results to
+maintain numerical precision. Throughout the inner loop over key/value blocks, all intermediate
+results stay on-chip. Only after processing all blocks for a given query block Qi is the final output
+Oi written back to HBM. The score tiles Sij are never written to HBM but exist only in on-chip
+memory during computation. This tiled approach means the full N × N attention scores matrix is
+never materialized in memory, fundamentally changing the memory requirements from quadratic to
+linear. The complete algorithmic details can be found in Dao [2023].
+The per-tile computational cost reveals why attention remains expensive even with FlashAttention’s
+memory optimizations. For each tile (i, j), the algorithm performs two equally expensive matrix
+multiplications: computing the attention scores Sij = QiK⊤ j and applying them to values ˜PijVj,
+each requiring 2BMBNd FLOPs. The algorithm must also load both Kj and Vj blocks from HBM,
+with each block containing BNd elements. Additional overhead from computing exponentials and
+maintaining running statistics is comparatively minor (O(BMBN) operations). Since FlashAttention
+processes MQ × MKV total tiles (approximately half for causal attention), and the QK and PV
+operations equally dominate the computational cost, each contributes roughly 2N 2d FLOPs to the
+total complexity.
+B.3 Calibration and Practical Details
+Threshold tensor. We calibrate a tensor T ∈ RS×L×H×⌈Nmax/BM⌉ where S is the number of
+sparsity levels, L is the number of layers, H is the number of heads, and Nmax is the maximum
+calibration sequence length. At inference, selecting sparsity level k extracts the slice T[k, :, :, :],
+which provides per-layer, per-head, per-position thresholds.
+15
+
+Storage overhead. Storage is minimal: for a single sparsity level and Nmax = 65,536, Llama-
+3.1-8B requires approximately 5.2 × 105 threshold values, negligible compared to the model’s 8B
+parameters (0.007%).
+Practical considerations. For sequences not aligned with block boundaries, we pad by repeating
+the last token to avoid introducing artificial scores that would distort the top-k selection. Sequences
+exceeding Nmax reuse thresholds from position Nmax, as attention patterns empirically stabilize in
+later positions. While presented for causal attention, BSFA extends naturally to bidirectional settings.
+Deployment flexibility. Storing multiple sparsity levels enables dynamic adjustment of the latency-
+accuracy trade-off at deployment time without recalibration. Different applications may prioritize
+speed versus accuracy differently, and specific tasks like information retrieval can use much higher
+sparsity while maintaining accuracy.
+16

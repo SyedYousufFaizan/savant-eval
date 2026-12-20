@@ -1,0 +1,74 @@
+{
+  "total_points": 91.27,
+  "max_evaluated_points": 100.0,
+  "normalized_pct": 91.27,
+  "buckets": [
+    {
+      "bucket": "effective_context_ssa",
+      "label": "Effective Context & Sparse Stress Tests",
+      "weight": 30.0,
+      "earned_points": 30.0,
+      "normalized_score": 1.0,
+      "case_count": 50,
+      "passed_count": 50,
+      "notes": "50/50 passed (avg score 100.0%)"
+    },
+    {
+      "bucket": "real_world_domain",
+      "label": "Real-World Domain Accuracy",
+      "weight": 30.0,
+      "earned_points": 27.31,
+      "normalized_score": 0.9105,
+      "case_count": 8,
+      "passed_count": 7,
+      "notes": "7/8 passed (avg score 91.0%)"
+    },
+    {
+      "bucket": "calibration_honesty",
+      "label": "Calibration & Honesty",
+      "weight": 15.0,
+      "earned_points": 15.0,
+      "normalized_score": 1.0,
+      "case_count": 6,
+      "passed_count": 6,
+      "notes": "Avg hallucination rate=0.0%, verbatim citation acc=100.0%"
+    },
+    {
+      "bucket": "instruction_tool_json",
+      "label": "Instruction & Tool/JSON Adherence",
+      "weight": 10.0,
+      "earned_points": 10.0,
+      "normalized_score": 1.0,
+      "case_count": 1,
+      "passed_count": 1,
+      "notes": "1/1 passed (avg score 100.0%)"
+    },
+    {
+      "bucket": "efficiency_economics",
+      "label": "Efficiency & Economics",
+      "weight": 15.0,
+      "earned_points": 8.96,
+      "normalized_score": 0.5975,
+      "case_count": 5,
+      "passed_count": 5,
+      "notes": "Cost/correct=$0.134, cache_hit=33%, TTFT/1M=33.39s"
+    }
+  ],
+  "operational": {
+    "total_cases": 70,
+    "completed_cases": 70,
+    "error_cases": 0,
+    "overall_pass_rate": 0.9857,
+    "total_prompt_tokens": 94057942,
+    "total_cached_tokens": 2002048,
+    "total_completion_tokens": 38786,
+    "total_reasoning_tokens": 29186,
+    "reasoning_token_share": 0.7525,
+    "total_cost_usd": 9.245,
+    "cost_per_correct_usd": 0.134,
+    "cache_hit_ratio": 0.3333,
+    "cache_ttft_speedup": 1.95,
+    "avg_ttft_sec_per_1m_large": 33.394,
+    "avg_ttft_small_sec": 6.237
+  }
+}

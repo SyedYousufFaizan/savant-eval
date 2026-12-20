@@ -1,0 +1,45 @@
+# Full 32K -> 3.9M Context Ladder for Tier 1 Sparse-Attention Stress Tests + Tier 3 Systems
+name: savant-1.4-4m-ladder
+provider: subq
+model: subq-savant-1.4
+api_mode: chat_completions
+
+context_ladder:
+  - 32000
+  - 128000
+  - 512000
+  - 1000000
+  - 2000000
+  - 3500000
+
+efforts:
+  - high
+
+tier1_depths:
+  - 0.05
+  - 0.25
+  - 0.50
+  - 0.75
+  - 0.95
+tier1_aggregation_count: 30
+tier1_override_steps: 7
+tier1_abstention_questions: 10
+
+suites:
+  - tier1_niah
+  - tier1_multihop
+  - tier1_aggregation
+  - tier1_overrides
+  - tier1_abstention
+  - tier3_cache
+  - tier3_effort_sweep
+  - tier3_ceiling
+
+tier3_cache_tokens: 2000000
+tier3_ceiling_tokens:
+  - 3500000
+  - 3900000
+
+max_budget_usd: 15.0
+max_tokens: 32768
+seed: 42
