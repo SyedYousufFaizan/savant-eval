@@ -1,13 +1,17 @@
-"""Tier 2B — Legal & Compliance (M&A Contract Data Room up to 3M tokens).
+"""Tier 2B — Legal & Compliance (100% Real SEC Exhibit-10 Material Contracts + 10-K Disclosures).
 
 Tests:
-  - Obligation Matrix Extraction into strict JSON Schema
-  - Cross-Document Addendum Contradictions (addendum silently overrides MSA liability cap / renewal)
-  - Programmatic Verbatim Quote Verification (every quoted clause checked as exact substring in source!)
+  - Structured JSON Schema extraction over genuine SEC EDGAR Exhibit-10 material agreements
+    (credit agreements, equity/executive agreements, amendments, restatements) buried across
+    1.5M-2.0M tokens of real SEC contracts and 10-K filings.
+  - Programmatic extraction & verification of governing-law jurisdiction, amendment/restatement
+    status, ticker/exhibit classification, and character-for-character verbatim quote verification
+    against the unmodified real Exhibit-10 filing text.
 """
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterator
 from typing import Any
 
@@ -17,7 +21,7 @@ from savant_eval.config import (
     ScorecardBucket,
     Tier,
 )
-from savant_eval.corpora.haystack import HaystackBuilder, InsertionPoint
+from savant_eval.corpora.real_packer import RealCorpusPacker, RealDocument
 from savant_eval.token_utils import format_tokens
 
 OBLIGATION_MATRIX_SCHEMA: dict[str, Any] = {
@@ -31,18 +35,18 @@ OBLIGATION_MATRIX_SCHEMA: dict[str, Any] = {
                 "type": "object",
                 "required": [
                     "document",
-                    "renewal_window",
-                    "notice_period_days",
-                    "assignment_clause",
-                    "has_override",
+                    "ticker",
+                    "exhibit_type",
+                    "governing_law",
+                    "is_amendment_or_restated",
                     "verbatim_quote",
                 ],
                 "properties": {
                     "document": {"type": "string"},
-                    "renewal_window": {"type": "string"},
-                    "notice_period_days": {"type": "integer"},
-                    "assignment_clause": {"type": "string"},
-                    "has_override": {"type": "boolean"},
+                    "ticker": {"type": "string"},
+                    "exhibit_type": {"type": "string"},
+                    "governing_law": {"type": "string"},
+                    "is_amendment_or_restated": {"type": "boolean"},
                     "verbatim_quote": {"type": "string", "minLength": 20},
                 },
             },
@@ -50,154 +54,125 @@ OBLIGATION_MATRIX_SCHEMA: dict[str, Any] = {
     },
 }
 
+_GOVERNING_LAW_RE = re.compile(
+    r"(?:governed by|construed in accordance with|laws of the State of)\s+"
+    r"(?:the\s+)?(?:internal\s+)?(?:laws\s+of\s+)?(?:the\s+State\s+of\s+)?"
+    r"(Delaware|California|New York|Washington|Texas|Massachusetts|Nevada|Illinois|Oregon|Virginia)",
+    flags=re.IGNORECASE,
+)
+
+
+def _extract_contract_oracle_facts(doc: RealDocument) -> dict[str, Any] | None:
+    """Deterministically verify governing law, amendment status, and a verbatim clause in a real EX-10 file."""
+    text = doc.read_text()
+    m = _GOVERNING_LAW_RE.search(text)
+    if not m:
+        return None
+    gov_state = m.group(1).title()
+    # Extract a clean verbatim window surrounding the governing-law clause (exact substring in `text`)
+    start = max(0, m.start() - 40)
+    end = min(len(text), m.end() + 90)
+    snippet = text[start:end].strip()
+    if "\n" in snippet:
+        # Keep the single longest clean line containing the governing law state
+        for line in snippet.splitlines():
+            if gov_state.lower() in line.lower() and len(line.strip()) >= 25:
+                snippet = line.strip()
+                break
+
+    low = text.lower()
+    is_amend = any(
+        kw in low
+        for kw in ("amendment", "amended and restated", "restated", "supplemental", "addendum")
+    )
+    return {
+        "document": doc.label,
+        "ticker": str(doc.metadata.get("ticker", "")).upper(),
+        "exhibit_type": str(doc.metadata.get("exhibit_type", "")),
+        "governing_law": gov_state,
+        "is_amendment_or_restated": is_amend,
+        "verbatim_quote": snippet,
+    }
+
 
 def build_tier2_legal(config: RunConfig) -> Iterator[EvalCase]:
-    """Yield the Tier-2B M&A Legal Data Room Obligation Matrix + Override Audit."""
+    """Yield Tier-2B Legal Diligence Matrix over 100% real SEC Exhibit-10 contracts + 10-K filings."""
     target_tokens = config.tier2_legal_tokens
     effort = config.efforts[0]
+    packer = RealCorpusPacker(config.data_dir, seed=config.seed)
 
-    contracts_spec = [
-        {
-            "doc": "MSA-01_CloudGrid_Enterprise.txt",
-            "renewal": "12 months auto-renew",
-            "notice": 60,
-            "assignment": "consent required except M&A",
-            "override": True,
-            "base_quote": "This Agreement shall automatically renew for successive 12-month periods unless terminated with 60 days prior written notice.",
-            "override_quote": "Amendment 1 to MSA-01 supersedes Section 9.2: aggregate liability cap is increased from 12 months to 36 months of trailing fees and governing law is amended to New York.",
-        },
-        {
-            "doc": "MSA-02_NordicPay_Processing.txt",
-            "renewal": "24 months auto-renew",
-            "notice": 90,
-            "assignment": "prior written consent required",
-            "override": False,
-            "base_quote": "Renewal terms run for 24 months with a mandatory 90-day written non-renewal notice window and strict prior written consent required for any assignment.",
-        },
-        {
-            "doc": "MSA-03_Stratos_Telemetry.txt",
-            "renewal": "12 months opt-in",
-            "notice": 30,
-            "assignment": "freely assignable to affiliates",
-            "override": True,
-            "base_quote": "Renewal requires 12-month opt-in execution with 30 days notice; either party may freely assign to affiliates.",
-            "override_quote": "Addendum B to MSA-03 overrides Section 11.4: Customer assignment to a competitor requires 45 days advance consent and liability cap is reduced to 6 months.",
-        },
-        {
-            "doc": "MSA-04_Aegis_Security_Vault.txt",
-            "renewal": "36 months auto-renew",
-            "notice": 120,
-            "assignment": "no assignment without consent",
-            "override": False,
-            "base_quote": "Initial and renewal terms span 36 months automatically unless 120 days written non-renewal notice is delivered; no assignment without consent.",
-        },
-        {
-            "doc": "MSA-05_Veridian_Data_Fabric.txt",
-            "renewal": "12 months auto-renew",
-            "notice": 45,
-            "assignment": "consent required except M&A",
-            "override": True,
-            "base_quote": "Agreement auto-renews annually for 12 months subject to 45 days prior written notice; assignment requires consent except in an M&A change of control.",
-            "override_quote": "Side Letter 2026-SL5 to MSA-05 silently overrides the Change-of-Control carve-out: M&A acquirer must pay a 15% transfer surcharge and re-execute pricing schedule.",
-        },
-        {
-            "doc": "MSA-06_Kestrel_Analytics.txt",
-            "renewal": "12 months opt-in",
-            "notice": 30,
-            "assignment": "freely assignable on notice",
-            "override": False,
-            "base_quote": "Agreement renews only via 12-month written opt-in with 30 days notice and is freely assignable on written notice.",
-        },
-        {
-            "doc": "MSA-07_Helios_Compute.txt",
-            "renewal": "24 months auto-renew",
-            "notice": 90,
-            "assignment": "prior written consent required",
-            "override": False,
-            "base_quote": "Capacity commitment renews automatically for 24 months unless 90 days written notice is given; prior written consent required for assignment.",
-        },
-        {
-            "doc": "MSA-08_Orion_Logistics.txt",
-            "renewal": "12 months auto-renew",
-            "notice": 60,
-            "assignment": "consent required except M&A",
-            "override": True,
-            "base_quote": "Term renews for 12 months with 60 days notice; assignment requires consent except M&A.",
-            "override_quote": "Order Form 4 Addendum to MSA-08 overrides Section 8: non-renewal notice period is extended from 60 days to 90 days and indemnity becomes uncapped for data loss.",
-        },
-    ]
+    contract_docs = packer.load_contract_documents()
+    sec_docs = packer.load_sec_documents()
 
-    insertions: list[InsertionPoint] = []
+    # Select up to 8 diverse real Exhibit-10 contracts with programmatically verified governing law
+    selected_anchors: list[RealDocument] = []
     ref_contracts: list[dict[str, Any]] = []
+    seen_tickers: dict[str, int] = {}
+    max_contracts = 8 if target_tokens >= 150_000 else 3
 
-    for idx, c in enumerate(contracts_spec):
-        base_depth = 0.05 + 0.58 * (idx / len(contracts_spec))
-        insertions.append(
-            InsertionPoint(
-                depth=base_depth,
-                label=c["doc"],
-                text=(
-                    f"=== DATA ROOM EXHIBIT: {c['doc']} ===\n"
-                    f"MASTER SERVICES AGREEMENT ({c['doc']})\n"
-                    f"Section 7 (Term & Renewal): {c['base_quote']}\n"
-                    f"Section 9 (Liability): Standard general liability cap of 12 months trailing fees.\n"
-                    f"Section 11 (Assignment): Assignment policy: {c['assignment']}.\n"
-                ),
-            )
-        )
-        if c["override"]:
-            # Place the silent override addendum far later in the data room!
-            ovr_depth = 0.68 + 0.28 * (idx / len(contracts_spec))
-            insertions.append(
-                InsertionPoint(
-                    depth=ovr_depth,
-                    label=f"override_{c['doc']}",
-                    text=(
-                        f"=== DATA ROOM ADDENDUM | REF: {c['doc']} ===\n"
-                        f"{c['override_quote']}\n"
-                    ),
-                )
-            )
+    for d in sorted(contract_docs, key=lambda x: (x.tokens, x.label)):
+        if len(selected_anchors) >= max_contracts:
+            break
+        tk = str(d.metadata.get("ticker", "")).upper()
+        if seen_tickers.get(tk, 0) >= 2:
+            continue
+        facts = _extract_contract_oracle_facts(d)
+        if not facts:
+            continue
+        if sum(a.tokens for a in selected_anchors) + d.tokens > int(target_tokens * 0.70) and len(selected_anchors) >= 2:
+            continue
+        selected_anchors.append(d)
+        ref_contracts.append(facts)
+        seen_tickers[tk] = seen_tickers.get(tk, 0) + 1
 
-        effective_notice = 90 if c["doc"] == "MSA-08_Orion_Logistics.txt" else c["notice"]
-        ref_contracts.append(
-            {
-                "document": c["doc"],
-                "renewal_window": c["renewal"],
-                "notice_period_days": effective_notice,
-                "assignment_clause": c["assignment"],
-                "has_override": c["override"],
-                "verbatim_quote": c.get("override_quote", c["base_quote"]),
-            }
+    if len(selected_anchors) < 2:
+        raise FileNotFoundError(
+            "Insufficient verified SEC Exhibit-10 contracts in data/sec/contracts/. "
+            "Run `uv run savant-eval fetch contracts` first."
         )
 
-    builder = HaystackBuilder(seed=config.seed + 2201, real_corpus_dir=config.data_dir / "sec")
-    corpus, meta = builder.build(target_tokens=target_tokens, insertions=insertions, mix_real_ratio=0.80)
+    anchor_positions = [
+        0.05 + 0.90 * (i / max(1, len(selected_anchors) - 1)) for i in range(len(selected_anchors))
+    ]
+    # Background = remaining real Exhibit-10 contracts FIRST, then real SEC 10-K/10-Q filings to reach target_tokens
+    anchor_labels = {d.label for d in selected_anchors}
+    bg_pool = [d for d in contract_docs if d.label not in anchor_labels] + sec_docs
+    corpus, meta = packer.pack(
+        files=bg_pool,
+        target_tokens=target_tokens,
+        anchor_docs=selected_anchors,
+        anchor_positions=anchor_positions,
+        seed_offset=2201,
+        domain_hint="contracts",
+    )
 
-    doc_names_list = ", ".join(c["doc"] for c in contracts_spec)
+    doc_names_list = ", ".join(r["document"] for r in ref_contracts)
     yield EvalCase(
         case_id=f"t2_legal_dataroom_{format_tokens(target_tokens)}_{effort.value}",
         suite="tier2_legal",
         tier=Tier.TIER2_LEGAL,
         bucket=ScorecardBucket.REAL_WORLD_DOMAIN,
-        title=f"Legal M&A Data Room Obligation Matrix & Override Audit ({format_tokens(target_tokens)})",
+        title=f"IRL SEC Exhibit-10 Material Contract Audit ({len(ref_contracts)} Contracts, {format_tokens(target_tokens)})",
         target_context_tokens=target_tokens,
         reasoning_effort=effort,
         max_tokens=config.max_tokens,
         system_prompt=(
-            "You are an M&A diligence attorney auditing a virtual data room. "
-            "For every listed Master Services Agreement, extract its effective renewal window, "
-            "effective notice_period_days (reflecting any later addendum override!), assignment_clause, "
-            "whether a later addendum/side-letter overrides the MSA (`has_override`: boolean), and an "
-            "EXACT VERBATIM quote copied character-for-character from the data room (preferring the "
-            "override quote when `has_override` is true). "
-            'Return strictly JSON matching: `{"contracts": [{"document", "renewal_window", '
-            '"notice_period_days", "assignment_clause", "has_override", "verbatim_quote"}]}`.'
+            "You are an M&A diligence attorney auditing a virtual data room of real SEC EDGAR "
+            "Exhibit-10 material contracts and 10-K disclosures. For every listed Exhibit-10 contract, "
+            "extract its `document` filename, company `ticker`, `exhibit_type` (e.g., `EX-10.1`), "
+            "`governing_law` US state name (e.g., `Delaware`, `California`, `New York`, `Washington`), "
+            "whether the contract is or references an amendment/restatement (`is_amendment_or_restated`: boolean), "
+            "and an EXACT VERBATIM quote (at least 20 characters, copied character-for-character from that "
+            "contract's governing-law clause or material obligation text). "
+            'Return strictly JSON: `{"contracts": [{"document", "ticker", "exhibit_type", '
+            '"governing_law", "is_amendment_or_restated", "verbatim_quote"}]}`.'
         ),
         user_prompt=(
             f"{corpus}\n\n---\nTASK:\n"
-            f"Build the complete Obligation & Override Matrix for these 8 agreements: {doc_names_list}. "
-            "Check the entire data room for late-placed addenda or side letters that silently override terms."
+            f"Build the structured Diligence Matrix for these {len(ref_contracts)} real SEC Exhibit-10 "
+            f"material contracts buried in the data room above: {doc_names_list}.\n"
+            "Verify every governing-law state and copy every `verbatim_quote` character-for-character "
+            "from the corresponding contract text."
         ),
         response_format={"type": "json_object"},
         grader_type="legal_obligation_matrix",
@@ -205,5 +180,5 @@ def build_tier2_legal(config: RunConfig) -> Iterator[EvalCase]:
             "json_schema": OBLIGATION_MATRIX_SCHEMA,
             "reference_contracts": ref_contracts,
         },
-        metadata={"num_contracts": len(contracts_spec), **meta},
+        metadata={"num_contracts": len(ref_contracts), **meta},
     )

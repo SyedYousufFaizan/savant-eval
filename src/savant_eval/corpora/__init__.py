@@ -1,24 +1,75 @@
-"""Corpus generation, real-world dataset fetchers, and multimodal asset builders."""
+"""Real-world corpus fetchers, zero-synthetic packers, and deterministic ground-truth oracles."""
 
-from savant_eval.corpora.fetchers import (
-    fetch_arxiv_papers,
-    fetch_oss_repos,
-    fetch_sec_filings,
+from savant_eval.corpora.downloader import (
+    DOWNLOAD_CATEGORIES,
+    VALID_CATEGORY_KEYS,
+    print_readiness_table,
+    run_downloader,
 )
-from savant_eval.corpora.haystack import HaystackBuilder, InsertionPoint
-from savant_eval.corpora.multimodal import (
-    ChartSpec,
-    generate_financial_summary_pdf,
-    generate_telemetry_chart,
+from savant_eval.corpora.fetchers import (
+    extract_arxiv_figure_images,
+    fetch_arxiv_papers,
+    fetch_github_issues_and_ci_logs,
+    fetch_oss_repos,
+    fetch_sec_exhibit10_contracts,
+    fetch_sec_filings,
+    fetch_sec_pdfs,
+    fetch_sec_xbrl_facts,
+    summarize_corpus_tokens,
+)
+from savant_eval.corpora.oracles import (
+    MultiHopChain,
+    RealBugSandbox,
+    RepoASTIndex,
+    SymbolDefinition,
+    XBRLFact,
+    analyze_repo_ast,
+    build_arxiv_ground_truth,
+    compute_xbrl_gross_margin_delta,
+    compute_xbrl_yoy_margin_or_growth,
+    discover_and_pin_verified_bugs,
+    extract_real_bug_sandbox,
+    load_verified_arxiv_figures,
+    load_verified_bugs,
+    query_xbrl_ground_truth,
+    verify_bug_sandbox,
+)
+from savant_eval.corpora.real_packer import (
+    RealCorpusPacker,
+    RealDocument,
+    pack_whole_documents,
 )
 
 __all__ = [
-    "ChartSpec",
-    "HaystackBuilder",
-    "InsertionPoint",
+    "DOWNLOAD_CATEGORIES",
+    "VALID_CATEGORY_KEYS",
+    "MultiHopChain",
+    "RealBugSandbox",
+    "RealCorpusPacker",
+    "RealDocument",
+    "RepoASTIndex",
+    "SymbolDefinition",
+    "XBRLFact",
+    "analyze_repo_ast",
+    "build_arxiv_ground_truth",
+    "compute_xbrl_gross_margin_delta",
+    "compute_xbrl_yoy_margin_or_growth",
+    "discover_and_pin_verified_bugs",
+    "extract_arxiv_figure_images",
+    "extract_real_bug_sandbox",
     "fetch_arxiv_papers",
+    "fetch_github_issues_and_ci_logs",
     "fetch_oss_repos",
+    "fetch_sec_exhibit10_contracts",
     "fetch_sec_filings",
-    "generate_financial_summary_pdf",
-    "generate_telemetry_chart",
+    "fetch_sec_pdfs",
+    "fetch_sec_xbrl_facts",
+    "load_verified_arxiv_figures",
+    "load_verified_bugs",
+    "pack_whole_documents",
+    "print_readiness_table",
+    "query_xbrl_ground_truth",
+    "run_downloader",
+    "summarize_corpus_tokens",
+    "verify_bug_sandbox",
 ]

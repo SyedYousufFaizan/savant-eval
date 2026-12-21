@@ -196,8 +196,6 @@ class RunConfig(BaseModel):
         default_factory=lambda: [ReasoningEffort.HIGH]
     )
     tier1_depths: list[float] = Field(default_factory=lambda: [0.05, 0.25, 0.50, 0.75, 0.95])
-    tier1_aggregation_count: int = 30
-    tier1_override_steps: int = 7
     tier1_abstention_questions: int = 10
 
     # Which suites to run
@@ -220,9 +218,9 @@ class RunConfig(BaseModel):
         ]
     )
 
-    # Tier 2 target context lengths (tokens) — tuned for realistic 4M stress
-    tier2_code_tokens: int = 1_500_000
-    tier2_legal_tokens: int = 2_000_000
+    # Tier 2 target context lengths (tokens) — 100% unmodified IRL corpora
+    tier2_code_tokens: int = 2_000_000
+    tier2_legal_tokens: int = 1_500_000
     tier2_finance_tokens: int = 2_000_000
     tier2_science_tokens: int = 1_500_000
     tier2_multimodal_tokens: int = 1_500_000
@@ -234,7 +232,7 @@ class RunConfig(BaseModel):
 
     # Operational safety & budget limits
     max_budget_usd: float = 25.0
-    max_tokens: int = 16_384
+    max_tokens: int = 32_768
     tpm_input_limit: int = 4_800_000  # SubQ org default is 5M input TPM; leave 200K safety buffer
     inline_payload_limit_bytes: int = 22 * 1024 * 1024  # SubQ inline cap is 25 MiB
     seed: int = 42

@@ -13,10 +13,11 @@ from rich.console import Console
 from rich.table import Table
 
 from savant_eval.config import ReasoningEffort, RunConfig
-from savant_eval.corpora.fetchers import (
-    fetch_arxiv_papers,
-    fetch_oss_repos,
-    fetch_sec_filings,
+from savant_eval.corpora.downloader import (
+    VALID_CATEGORY_KEYS,
+    print_readiness_table,
+    resolve_download_selection,
+    run_downloader,
 )
 from savant_eval.grading.scorecard import compute_scorecard
 from savant_eval.live_ui import serve_live_ui
@@ -144,35 +145,97 @@ def estimate(
     print_estimate_table(est, console)
 
 
+@app.command("download")
+def download_corpora(
+    categories: Annotated[
+        list[str] | None,
+        typer.Argument(
+            help="Categories to download (repos sec xbrl contracts pdfs arxiv figures logs | all). "
+            "Omit on an interactive terminal or pass --interactive for a checklist menu."
+        ),
+    ] = None,
+    data_dir: Annotated[Path, typer.Option("--data-dir", help="Destination directory")] = Path("data"),
+    interactive: Annotated[
+        bool,
+        typer.Option("--interactive", "-i", help="Show interactive category selection checklist"),
+    ] = False,
+    force: Annotated[
+        bool,
+        typer.Option("--force", "-f", help="Re-download / refresh even if cached files already meet targets"),
+    ] = False,
+    history_depth: Annotated[
+        int,
+        typer.Option("--history-depth", help="Shallow git history depth for Starlette/Pydantic bugfix tests"),
+    ] = 200,
+    arxiv_count: Annotated[int, typer.Option("--arxiv-count", help="Target number of arXiv papers")] = 215,
+    arxiv_pdfs: Annotated[bool, typer.Option("--arxiv-pdfs/--no-arxiv-pdfs", help="Download full arXiv PDFs")] = True,
+    status_only: Annotated[
+        bool,
+        typer.Option("--status", help="Only print current per-category 4M-context readiness table without downloading"),
+    ] = False,
+) -> None:
+    """Unified IRL data downloader with live progress, caching, interactive checklist, and 4M readiness check."""
+    _load_local_env()
+    if status_only:
+        print_readiness_table(data_dir, console)
+        return
+    try:
+        selected = resolve_download_selection(
+            categories,
+            interactive=interactive,
+            console=console,
+            data_dir=data_dir,
+        )
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+
+    run_downloader(
+        data_dir=data_dir,
+        categories=selected,
+        console=console,
+        force=force,
+        history_depth=history_depth,
+        arxiv_count=arxiv_count,
+        arxiv_pdfs=arxiv_pdfs,
+    )
+
+
 @app.command("fetch")
 def fetch_corpora(
     target: Annotated[
         str,
-        typer.Argument(help="Dataset to fetch: repos | sec | arxiv | all"),
+        typer.Argument(help=f"Dataset to fetch: {' | '.join(VALID_CATEGORY_KEYS)} | all"),
     ] = "all",
     data_dir: Annotated[Path, typer.Option("--data-dir", help="Destination directory")] = Path("data"),
-    arxiv_count: Annotated[int, typer.Option("--arxiv-count", help="Number of arXiv papers to fetch")] = 30,
+    force: Annotated[bool, typer.Option("--force", "-f", help="Refresh cached files")] = False,
+    history_depth: Annotated[
+        int,
+        typer.Option("--history-depth", help="Shallow git history depth for Starlette/Pydantic bugfix tests"),
+    ] = 200,
+    arxiv_count: Annotated[int, typer.Option("--arxiv-count", help="Target number of arXiv papers")] = 215,
     arxiv_pdfs: Annotated[bool, typer.Option("--arxiv-pdfs/--no-arxiv-pdfs", help="Download full arXiv PDFs")] = True,
 ) -> None:
-    """Fetch real open-source repos, SEC EDGAR filings, and arXiv papers into data/."""
+    """Alias for `savant-eval download` to fetch real-world corpora into data/."""
     _load_local_env()
-    targets = ["repos", "sec", "arxiv"] if target == "all" else [target]
-    for t in targets:
-        if t == "repos":
-            console.print("[cyan]Fetching open-source repositories (FastAPI, Starlette, Pydantic)...[/cyan]")
-            bundles = fetch_oss_repos(data_dir)
-            for name, path in bundles.items():
-                console.print(f"  [green]OK[/green] {name} -> {path} ({path.stat().st_size / 1e6:.2f} MB)")
-        elif t == "sec":
-            console.print("[cyan]Fetching SEC EDGAR 10-K/10-Q filings (NVDA, AMD, MSFT)...[/cyan]")
-            files = fetch_sec_filings(data_dir)
-            console.print(f"  [green]OK[/green] Saved {len(files)} filings in {data_dir / 'sec'}")
-        elif t == "arxiv":
-            console.print(f"[cyan]Fetching {arxiv_count} arXiv sparse-attention papers...[/cyan]")
-            recs = fetch_arxiv_papers(data_dir, max_results=arxiv_count, download_pdfs=arxiv_pdfs)
-            console.print(f"  [green]OK[/green] Saved {len(recs)} papers in {data_dir / 'arxiv'}")
-        else:
-            raise typer.BadParameter(f"Unknown target '{t}'. Use repos, sec, arxiv, or all.")
+    try:
+        selected = resolve_download_selection(
+            [target],
+            interactive=False,
+            console=console,
+            data_dir=data_dir,
+        )
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+
+    run_downloader(
+        data_dir=data_dir,
+        categories=selected,
+        console=console,
+        force=force,
+        history_depth=history_depth,
+        arxiv_count=arxiv_count,
+        arxiv_pdfs=arxiv_pdfs,
+    )
 
 
 @app.command("run")

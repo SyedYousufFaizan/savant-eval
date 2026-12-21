@@ -95,9 +95,10 @@ def estimate_run(config: RunConfig) -> CostEstimate:
             _add(s, 1, config.tier3_cache_tokens, eff0, cached_frac=0.95)
         elif s == "tier3_effort_sweep":
             L = min(1_000_000, max(config.context_ladder))
+            # Switching reasoning_effort invalidates SubQ prompt cache -> estimate uncached input accurately
             _add(s, 1, L, ReasoningEffort.LOW, cached_frac=0.0)
-            _add(s, 1, L, ReasoningEffort.HIGH, cached_frac=0.95)
-            _add(s, 1, L, ReasoningEffort.MAX, cached_frac=0.95)
+            _add(s, 1, L, ReasoningEffort.HIGH, cached_frac=0.0)
+            _add(s, 1, L, ReasoningEffort.MAX, cached_frac=0.0)
         elif s == "tier3_ceiling":
             for L in config.tier3_ceiling_tokens:
                 _add(s, 1, L, eff0)

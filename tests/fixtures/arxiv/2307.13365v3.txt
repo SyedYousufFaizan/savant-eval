@@ -1,0 +1,57 @@
+=== ARXIV PAPER: 2307.13365v3 | 2023-07-25 | Pay Attention to What You Need ===
+Pay Attention to What You Need
+Yifei Gao * Shaohong Chen * Lei Wang† Ruiting Dai Ziyun Zhang Kerui Ren Jiaji Wu Jun Cheng
+Abstract
+Although large language models (LLMs) have
+achieved significant success in natural language
+processing, they still struggle with long-context
+comprehension. Traditional approaches to miti-
+gating this issue typically rely on fine-tuning or
+retraining, which is both resource-intensive and
+challenging to deploy in lightweight industrial set-
+tings. In this paper, we investigate the potential to
+accomplish this without any additional resources.
+Through an in-depth study of the attention mecha-
+nism in LLMs, we propose a method called Scaled
+ReAttention (SRA) to strengthen LLMs’ ability
+to interpret and retrieve information by strategi-
+cally manipulating their attention scores during
+inference. Through extensive experiments, we
+demonstrate that integrating SRA significantly
+boosts LLMs’ performance on a variety of down-
+stream tasks, highlighting its practical potential
+for enhancing language understanding without
+incurring the overhead of traditional training.
+1. Introduction
+Large language models (LLMs) with attention mecha-
+nisms (OpenAI, 2023) have achieved tremendous success
+across a wide range of downstream tasks in recent years.
+Their success can largely be attributed to the superiority of
+the attention architecture (Vaswani et al., 2017). However,
+as tasks become more complex and the required contextual
+understanding increases, LLMs often fall short.
+When the input length exceeds a certain limit, LLMs of-
+ten “forget” previously mentioned content or experience
+“memory confusion,” leading to incorrect outputs. Even
+with prompt engineering techniques like Chain of Thought
+(CoT) (Nye et al., 2022; Wei et al., 2022), the models still
+struggle with complex problems. This limitation originates
+inherently from the model itself, making it unavoidable
+through fine-tuning or retraining—both of which demand
+substantial resources. This inspired the motivation for this
+paper: enhancing the model’s comprehension and retrieval
+capabilities without additional training.
+We began by identifying the attention mechanism as the
+critical component for retrieving and interpreting context
+within LLMs. Building on our empirical findings and ex-
+isting research (Wang et al., 2020; Zandieh et al., 2023),
+we noted that most tokens—and their corresponding atten-
+tion scores—have a negligible effect on the model’s rea-
+soning. Even after eliminating the majority of these scores,
+the model’s performance remained nearly unchanged, as
+illustrated in Figure 1. Intuitively, if we can better utilize
+the “wasted” attention scores, the model should achieve
+improved performance. By manually adjusting attention
+scores during inference and accepting a slight trade-off in
+model stability, we achieved a significant improvement in
+comprehension and retrieval capabilities, all w

@@ -1,4 +1,5 @@
-# Quick smoke test (~$0.05 on SubQ Savant 1.4, or $0 with --mock)
+# Quick IRL smoke test (~$0.20 on SubQ Savant 1.4, or $0 with --mock)
+# Requires downloaded IRL data in data/ (`uv run savant-eval download all`).
 name: savant-1.4-quick-smoke
 provider: subq
 model: subq-savant-1.4
@@ -15,8 +16,6 @@ tier1_depths:
   - 0.05
   - 0.50
   - 0.95
-tier1_aggregation_count: 12
-tier1_override_steps: 5
 tier1_abstention_questions: 6
 
 suites:
@@ -35,7 +34,7 @@ suites:
 
 tier2_code_tokens: 64000
 tier2_legal_tokens: 64000
-tier2_finance_tokens: 64000
+tier2_finance_tokens: 180000
 tier2_science_tokens: 64000
 tier2_multimodal_tokens: 64000
 tier2_agentic_tokens: 64000

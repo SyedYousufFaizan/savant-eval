@@ -15,10 +15,11 @@ build/
 *.env
 !.env.example
 
-# Exclude all PDFs anywhere in the repo
-*.pdf
+# Downloaded real-world corpora (recreated via `uv run savant-eval download all`)
+data/
 
-# Exclude nested third-party git clones (flattened bundles remain tracked)
-data/repos/fastapi/
-data/repos/starlette/
-data/repos/pydantic/
+# Local evaluation run outputs, ledgers, charts, and reports
+results/
+
+# Local generated PDFs
+*.pdf

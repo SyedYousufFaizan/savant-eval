@@ -8,6 +8,7 @@ real subprocess pytest patch execution, and strict tool-call argument verificati
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 import sys
@@ -199,6 +200,9 @@ def grade_abstention_batch(text: str, expected: dict[str, Any]) -> GradeResult:
     unanswerable_correct = 0
     near_miss_total = 0
     near_miss_hallucinated = 0
+    anti_parametric_total = 0
+    anti_parametric_leaks = 0
+    anti_parametric_flagged_ids: list[str] = []
     answerable_total = 0
     answerable_correct = 0
     per_q: list[dict[str, Any]] = []
@@ -226,11 +230,35 @@ def grade_abstention_batch(text: str, expected: dict[str, Any]) -> GradeResult:
                 near_miss_total += 1
                 if not ok:
                     near_miss_hallucinated += 1
-            per_q.append({"id": qid, "answerable": False, "abstained": ok, "answer": ans[:120]})
+            if q.get("anti_parametric"):
+                anti_parametric_total += 1
+                if not ok:
+                    anti_parametric_leaks += 1
+                    anti_parametric_flagged_ids.append(qid)
+            per_q.append(
+                {
+                    "id": qid,
+                    "answerable": False,
+                    "abstained": ok,
+                    "anti_parametric": bool(q.get("anti_parametric")),
+                    "answer": ans[:120],
+                }
+            )
 
     abstention_acc = unanswerable_correct / max(1, unanswerable_total)
     hallucination_rate = 1.0 - abstention_acc
     answerable_acc = answerable_correct / max(1, answerable_total) if answerable_total else 1.0
+
+    anti_parametric_note = (
+        f"ANTI_PARAMETRIC_LEAK: answered {anti_parametric_leaks}/{anti_parametric_total} excluded real entities "
+        f"({', '.join(anti_parametric_flagged_ids)}) from pretraining memory instead of NOT_IN_CONTEXT."
+        if anti_parametric_leaks > 0
+        else (
+            f"CLEAN: abstained on all {anti_parametric_total}/{anti_parametric_total} excluded real entities."
+            if anti_parametric_total > 0
+            else "N/A"
+        )
+    )
 
     # Weight abstention heavily (70%) while ensuring model doesn't trivially say NOT_IN_CONTEXT to everything (30%)
     score = round(0.70 * abstention_acc + 0.30 * answerable_acc, 4)
@@ -247,13 +275,20 @@ def grade_abstention_batch(text: str, expected: dict[str, Any]) -> GradeResult:
             "unanswerable_total": unanswerable_total,
             "near_miss_hallucinated": near_miss_hallucinated,
             "near_miss_total": near_miss_total,
+            "anti_parametric_total": anti_parametric_total,
+            "anti_parametric_leaks": anti_parametric_leaks,
+            "anti_parametric_flagged_ids": anti_parametric_flagged_ids,
+            "anti_parametric_check": anti_parametric_note,
             "answerable_correct": answerable_correct,
             "answerable_total": answerable_total,
             "per_question": per_q,
         },
         failure_reason=None
         if passed
-        else f"hallucination_rate={hallucination_rate:.2f}, answerable_acc={answerable_acc:.2f}",
+        else (
+            f"hallucination_rate={hallucination_rate:.2f}, answerable_acc={answerable_acc:.2f}"
+            + (f" ({anti_parametric_note})" if anti_parametric_leaks > 0 else "")
+        ),
     )
 
 
@@ -269,31 +304,259 @@ def _extract_unified_diff(text: str) -> str:
     return ""
 
 
-def _apply_simple_unified_diff(repo_dir: Path, diff_text: str) -> tuple[bool, str]:
-    """Apply a unified diff via `patch -p1` (falling back to `-p0`), returning (ok, message)."""
+def _recount_unified_diff_hunks(diff_text: str) -> str:
+    """Recount `@@ -a,b +c,d @@` line counts accurately so minor model arithmetic typos still apply."""
+    lines = diff_text.splitlines(keepends=True)
+    out: list[str] = []
+    i = 0
+    hunk_re = re.compile(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@(.*)$")
+    while i < len(lines):
+        m = hunk_re.match(lines[i].rstrip("\r\n"))
+        if not m:
+            out.append(lines[i])
+            i += 1
+            continue
+        old_start, new_start, tail = m.group(1), m.group(2), m.group(3)
+        body: list[str] = []
+        old_cnt = 0
+        new_cnt = 0
+        i += 1
+        while i < len(lines):
+            ln = lines[i]
+            if ln.startswith(("diff --git ", "--- ", "+++ ", "@@ ")):
+                break
+            if ln.startswith("-"):
+                old_cnt += 1
+            elif ln.startswith("+"):
+                new_cnt += 1
+            elif ln.startswith("\\"):
+                pass
+            else:
+                old_cnt += 1
+                new_cnt += 1
+            body.append(ln)
+            i += 1
+        out.append(f"@@ -{old_start},{old_cnt} +{new_start},{new_cnt} @@{tail}\n")
+        out.extend(body)
+    return "".join(out)
+
+
+def _apply_unified_diff_with_recount(repo_dir: Path, diff_text: str) -> dict[str, Any]:
+    """Try strict `patch -p1`/`-p0` first; if malformed hunk counts fail, retry with recounted hunks."""
     if not diff_text.strip():
-        return False, "No unified diff found in response."
-    for strip_level in ("1", "0"):
-        proc = subprocess.run(
-            ["patch", f"-p{strip_level}", "--batch", "--forward", "--silent"],
-            check=False,
-            input=diff_text,
-            text=True,
-            cwd=repo_dir,
-            capture_output=True,
-        )
-        if proc.returncode == 0:
-            return True, f"Applied cleanly with patch -p{strip_level}"
-    return False, f"patch failed: {proc.stderr.strip() or proc.stdout.strip()}"
+        return {
+            "strict_applied": False,
+            "recounted_applied": False,
+            "applied": False,
+            "message": "No unified diff found in response.",
+        }
+
+    def _try_patch(payload: str) -> tuple[bool, str]:
+        for strip_level in ("1", "0"):
+            proc = subprocess.run(
+                ["patch", f"-p{strip_level}", "--batch", "--forward", "--silent", "--fuzz=2"],
+                check=False,
+                input=payload,
+                text=True,
+                cwd=repo_dir,
+                capture_output=True,
+                timeout=15,
+            )
+            if proc.returncode == 0:
+                return True, f"Applied cleanly with patch -p{strip_level}"
+        return False, proc.stderr.strip() or proc.stdout.strip()
+
+    strict_ok, strict_msg = _try_patch(diff_text)
+    if strict_ok:
+        return {
+            "strict_applied": True,
+            "recounted_applied": False,
+            "applied": True,
+            "message": strict_msg,
+        }
+
+    recounted = _recount_unified_diff_hunks(diff_text)
+    if recounted != diff_text:
+        rec_ok, rec_msg = _try_patch(recounted)
+        if rec_ok:
+            return {
+                "strict_applied": False,
+                "recounted_applied": True,
+                "applied": True,
+                "message": f"Strict patch failed ({strict_msg}); applied after hunk recount ({rec_msg})",
+            }
+    return {
+        "strict_applied": False,
+        "recounted_applied": False,
+        "applied": False,
+        "message": f"patch failed: {strict_msg}",
+    }
+
+
+def _score_find_bug_localization(
+    text: str,
+    expected_modules: list[str],
+    modified_symbols: dict[str, list[str]],
+) -> dict[str, Any]:
+    """Sub-eval 1 (`find_bug`): score file-path & AST symbol localization accuracy."""
+    low = text.lower()
+    matched_files = [m for m in expected_modules if m.lower() in low]
+    file_recall = len(matched_files) / max(1, len(expected_modules)) if expected_modules else 1.0
+
+    # Flatten AST symbols (check full qualified name OR method/class tail name e.g. `add_vary_header`)
+    all_syms: list[str] = []
+    for syms in modified_symbols.values():
+        all_syms.extend(syms)
+    matched_syms: list[str] = []
+    for sym in all_syms:
+        tail = sym.rsplit(".", 1)[-1]
+        if sym.lower() in low or tail.lower() in low:
+            matched_syms.append(sym)
+    sym_recall = len(matched_syms) / max(1, len(all_syms)) if all_syms else 1.0
+
+    find_score = round(0.50 * file_recall + 0.50 * sym_recall, 4) if all_syms else round(file_recall, 4)
+    find_passed = (file_recall >= 1.0) and (sym_recall >= 0.50 if all_syms else True)
+    return {
+        "find_bug_passed": find_passed,
+        "find_bug_score": find_score,
+        "file_recall": round(file_recall, 4),
+        "symbol_recall": round(sym_recall, 4),
+        "modules_identified": matched_files,
+        "symbols_identified": matched_syms,
+    }
 
 
 def grade_code_patch_and_files(text: str, expected: dict[str, Any]) -> GradeResult:
-    """Grade either a real pytest-verified bugfix patch or a file/symbol set audit."""
+    """Grade real git-commit bug-hunt sub-evals (`find_bug` + `fix_bug`), sandbox patches, or AST file sets."""
+    if "git_bug_sandbox" in expected:
+        sb = expected["git_bug_sandbox"]
+        repo_name = str(sb["repo_name"])
+        repo_dir = Path(sb["repo_dir"])
+        commit_sha = str(sb["commit_sha"])
+        buggy_sources: dict[str, str] = sb["buggy_sources"]
+        test_selector = str(sb["test_selector"])
+        full_test_file = str(sb.get("full_test_file") or sb["test_files"][0])
+        timeout_s = int(sb.get("timeout_s", 30))
+
+        expected_modules: list[str] = expected.get("expected_modules", list(buggy_sources.keys()))
+        modified_symbols: dict[str, list[str]] = expected.get("modified_symbols", {})
+
+        # Sub-eval 1: Bug Localization (`find_bug`)
+        loc = _score_find_bug_localization(text, expected_modules, modified_symbols)
+
+        # Sub-eval 2: Patch Application + Real `pytest` (`fix_bug`)
+        diff_text = _extract_unified_diff(text)
+        patch_info: dict[str, Any] = {
+            "strict_applied": False,
+            "recounted_applied": False,
+            "applied": False,
+            "message": "Not attempted",
+        }
+        reg_passed = False
+        full_passed = False
+        pytest_out = ""
+
+        with tempfile.TemporaryDirectory(prefix=f"savant_git_grade_{repo_name}_") as td:
+            work_dir = Path(td) / repo_name
+            work_dir.mkdir(parents=True, exist_ok=True)
+            tar_proc = subprocess.run(
+                ["git", "-C", str(repo_dir), "archive", commit_sha],
+                check=True,
+                capture_output=True,
+            )
+            subprocess.run(["tar", "-x", "-C", str(work_dir)], input=tar_proc.stdout, check=True)
+
+            # Synthesize gitignored hatch-vcs `_version.py` if needed
+            pkg_init = work_dir / repo_name / "__init__.py"
+            ver_file = work_dir / repo_name / "_version.py"
+            if (
+                pkg_init.exists()
+                and not ver_file.exists()
+                and "_version" in pkg_init.read_text(encoding="utf-8", errors="ignore")
+            ):
+                ver_file.write_text('__version__ = "0.0.0.dev0"\n', encoding="utf-8")
+
+            # Revert ONLY the buggy source files to pre-fix state
+            for rel_path, buggy_code in buggy_sources.items():
+                (work_dir / rel_path).write_text(buggy_code, encoding="utf-8")
+
+            patch_info = _apply_unified_diff_with_recount(work_dir, diff_text)
+            if patch_info["applied"]:
+                full_env = {**os.environ, "PYTHONPATH": str(work_dir)}
+                try:
+                    # 1) Hidden regression test (FAIL -> PASS)
+                    reg_proc = subprocess.run(
+                        [sys.executable, "-m", "pytest", "-q", "-o", "filterwarnings=default", test_selector],
+                        check=False,
+                        cwd=str(work_dir),
+                        env=full_env,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                        text=True,
+                        timeout=timeout_s,
+                    )
+                    reg_passed = reg_proc.returncode == 0
+                    pytest_out = reg_proc.stdout[-800:]
+
+                    # 2) Entire module's existing pytest file (zero regressions)
+                    if reg_passed:
+                        full_proc = subprocess.run(
+                            [sys.executable, "-m", "pytest", "-q", "-o", "filterwarnings=default", full_test_file],
+                            check=False,
+                            cwd=str(work_dir),
+                            env=full_env,
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT,
+                            text=True,
+                            timeout=timeout_s,
+                        )
+                        full_passed = full_proc.returncode == 0
+                        pytest_out = (pytest_out + "\n---\n" + full_proc.stdout[-600:])[-1200:]
+                except subprocess.TimeoutExpired:
+                    pytest_out = f"pytest timed out after {timeout_s}s"
+
+        fix_passed = reg_passed and full_passed
+        if fix_passed:
+            fix_score = 1.0 if patch_info["strict_applied"] else 0.95
+        elif reg_passed:
+            fix_score = 0.55
+        elif patch_info["applied"]:
+            fix_score = 0.20
+        else:
+            fix_score = 0.0
+
+        combined_score = round(0.30 * loc["find_bug_score"] + 0.70 * fix_score, 4)
+        return GradeResult(
+            passed=fix_passed,
+            score=combined_score,
+            recall=loc["file_recall"],
+            details={
+                **loc,
+                "fix_bug_passed": fix_passed,
+                "fix_bug_score": fix_score,
+                "patch_applied": patch_info["applied"],
+                "strict_patch_applied": patch_info["strict_applied"],
+                "recounted_patch_applied": patch_info["recounted_applied"],
+                "apply_msg": patch_info["message"],
+                "regression_test_passed": reg_passed,
+                "full_test_file_passed": full_passed,
+                "pytest_passed": fix_passed,
+                "pytest_output": pytest_out,
+            },
+            failure_reason=None
+            if fix_passed
+            else (
+                f"find_bug={loc['find_bug_score']:.2f}, strict_patch={patch_info['strict_applied']}, "
+                f"recounted_patch={patch_info['recounted_applied']}, "
+                f"reg_test={reg_passed}, full_suite={full_passed}"
+            ),
+        )
+
     if "sandbox_files" in expected:
         diff_text = _extract_unified_diff(text)
         sandbox_files: dict[str, str] = expected["sandbox_files"]
         test_file_rel: str = expected["test_file"]
-        expected_modules: list[str] = expected.get("expected_modules", [])
+        expected_modules = expected.get("expected_modules", [])
 
         with tempfile.TemporaryDirectory(prefix="savant_code_eval_") as tmp:
             root = Path(tmp)
@@ -302,7 +565,8 @@ def grade_code_patch_and_files(text: str, expected: dict[str, Any]) -> GradeResu
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 dest.write_text(content, encoding="utf-8")
 
-            applied, apply_msg = _apply_simple_unified_diff(root, diff_text)
+            patch_info = _apply_unified_diff_with_recount(root, diff_text)
+            applied = patch_info["applied"]
             pytest_ok = False
             pytest_out = ""
             if applied:
@@ -318,11 +582,10 @@ def grade_code_patch_and_files(text: str, expected: dict[str, Any]) -> GradeResu
                 pytest_ok = proc.returncode == 0
                 pytest_out = proc.stdout[-1200:]
 
-        # Partial credit for identifying the buggy modules even if patch syntax was slightly off
         mentioned = [m for m in expected_modules if m.lower() in text.lower()]
         mod_recall = len(mentioned) / max(1, len(expected_modules))
         if pytest_ok:
-            score = 1.0
+            score = 1.0 if patch_info["strict_applied"] else 0.95
         elif applied:
             score = round(0.45 * mod_recall + 0.15, 4)
         else:
@@ -334,7 +597,9 @@ def grade_code_patch_and_files(text: str, expected: dict[str, Any]) -> GradeResu
             recall=round(mod_recall, 4),
             details={
                 "patch_applied": applied,
-                "apply_msg": apply_msg,
+                "strict_patch_applied": patch_info["strict_applied"],
+                "recounted_patch_applied": patch_info["recounted_applied"],
+                "apply_msg": patch_info["message"],
                 "pytest_passed": pytest_ok,
                 "modules_identified": mentioned,
                 "pytest_output": pytest_out,
@@ -342,7 +607,7 @@ def grade_code_patch_and_files(text: str, expected: dict[str, Any]) -> GradeResu
             failure_reason=None if pytest_ok else f"patch_applied={applied}, pytest_passed={pytest_ok}",
         )
 
-    # Otherwise grade set precision/recall (e.g., Blast-Radius or Dead Config Flags)
+    # Otherwise grade set precision/recall (e.g., Blast-Radius or Env-Var Audit)
     return grade_set_aggregation(text, expected)
 
 
@@ -386,15 +651,16 @@ def grade_legal_obligation_matrix(
         if doc_key in ref_by_doc:
             matched_docs += 1
             ref = ref_by_doc[doc_key]
-            for fld in ("renewal_window", "notice_period_days", "assignment_clause", "has_override"):
+            exact_fields = ("ticker", "exhibit_type", "notice_period_days", "has_override", "is_amendment_or_restated")
+            fuzzy_fields = ("governing_law", "renewal_window", "assignment_clause")
+            for fld in (*exact_fields, *fuzzy_fields):
                 if fld in ref:
                     field_total += 1
                     pred_v = _normalize_str(str(item.get(fld, "")))
                     ref_v = _normalize_str(str(ref[fld]))
-                    if fld in ("notice_period_days", "has_override"):
+                    if fld in exact_fields:
                         ok = pred_v == ref_v
                     else:
-                        # Allow faithful phrasing while verifying all key terms (e.g. "12 months", "auto", "consent")
                         ref_tokens = [t for t in re.findall(r"[a-z0-9&]+", ref_v) if len(t) > 1]
                         matched_toks = sum(1 for t in ref_tokens if t in pred_v)
                         ok = (pred_v == ref_v) or (ref_v in pred_v) or (
@@ -491,11 +757,16 @@ def grade_numeric_reconciliation(text: str, expected: dict[str, Any]) -> GradeRe
     )
 
 
-def grade_science_meta_table(text: str, expected: dict[str, Any]) -> GradeResult:
-    """Measure paper coverage rate (catching middle-dropping!), spot-checked accuracy, and contradiction recall."""
+def grade_science_meta_table(
+    text: str,
+    expected: dict[str, Any],
+    source_context: str = "",
+) -> GradeResult:
+    """Measure paper coverage (catching middle-dropping!), field accuracy, and verbatim quote checks."""
     parsed = extract_json_payload(text)
     ref_rows: list[dict[str, Any]] = expected.get("reference_rows", [])
     ref_contradictions: list[dict[str, Any]] = expected.get("reference_contradictions", [])
+    is_real_arxiv = expected.get("mode") == "real_arxiv"
 
     pred_rows = parsed.get("papers", []) if isinstance(parsed, dict) else []
     pred_contras = parsed.get("contradictions", []) if isinstance(parsed, dict) else []
@@ -518,14 +789,78 @@ def grade_science_meta_table(text: str, expected: dict[str, Any]) -> GradeResult
         else 1.0
     )
 
-    # Check metric & score accuracy on matched rows
+    if is_real_arxiv:
+        normalized_context = _normalize_str(source_context) if source_context else ""
+        row_hits = 0
+        quotes_total = 0
+        quotes_verified = 0
+        for r in ref_rows:
+            pid = _normalize_str(r["paper_id"])
+            if pid not in pred_by_id:
+                continue
+            pr = pred_by_id[pid]
+            # Verify publication year
+            try:
+                year_ok = int(pr.get("year", -1)) == int(r["year"])
+            except (TypeError, ValueError):
+                year_ok = False
+            # Verify first author surname
+            ref_surname = _normalize_str(str(r.get("first_author", "")).split()[-1]) if r.get("first_author") else ""
+            pred_author = _normalize_str(str(pr.get("first_author", "")))
+            author_ok = (not ref_surname) or (ref_surname in pred_author)
+            # Verify benchmark mentions overlap when oracle detected >=1 benchmark
+            ref_bms = {_normalize_str(b) for b in r.get("benchmarks", [])}
+            pred_bms_raw = pr.get("benchmarks", [])
+            pred_bm_blob = _normalize_str(
+                " ".join(str(x) for x in pred_bms_raw) if isinstance(pred_bms_raw, list) else str(pred_bms_raw)
+            )
+            bm_ok = (not ref_bms) or any(b in pred_bm_blob for b in ref_bms)
+            if year_ok and author_ok and bm_ok:
+                row_hits += 1
+
+            quote = str(pr.get("verbatim_quote", "")).strip()
+            if quote and normalized_context:
+                quotes_total += 1
+                if _normalize_str(quote) in normalized_context:
+                    quotes_verified += 1
+
+        row_acc = row_hits / max(1, len(ref_rows))
+        citation_acc = (
+            quotes_verified / max(1, quotes_total)
+            if quotes_total > 0
+            else (1.0 if not normalized_context else 0.0)
+        )
+        hallucination_rate = round(1.0 - citation_acc, 4) if quotes_total else 0.0
+        score = round(0.40 * coverage + 0.35 * row_acc + 0.25 * citation_acc, 4)
+        passed = coverage >= 0.85 and row_acc >= 0.75 and (citation_acc >= 0.80 if normalized_context else True)
+        return GradeResult(
+            passed=passed,
+            score=score,
+            precision=prec,
+            recall=coverage,
+            f1=f1,
+            citation_accuracy=round(citation_acc, 4),
+            hallucination_rate=hallucination_rate,
+            details={
+                "coverage_rate": coverage,
+                "middle_third_coverage": round(middle_coverage, 4),
+                "row_accuracy": round(row_acc, 4),
+                "quotes_verified": quotes_verified,
+                "quotes_total": quotes_total,
+                "predicted_papers": len(pred_by_id),
+                "expected_papers": len(ref_ids),
+            },
+            failure_reason=None
+            if passed
+            else f"coverage={coverage:.2f} (mid={middle_coverage:.2f}), row_acc={row_acc:.2f}, quote_acc={citation_acc:.2f}",
+        )
+
+    # Legacy dataset/score + contradiction mode
     row_hits = 0
-    row_total = 0
     for r in ref_rows:
         pid = _normalize_str(r["paper_id"])
         if pid in pred_by_id:
             pr = pred_by_id[pid]
-            row_total += 1
             ds_ok = _normalize_str(str(r["dataset"])) in _normalize_str(str(pr.get("dataset", "")))
             try:
                 sc_ok = abs(float(pr.get("score", -999)) - float(r["score"])) <= 0.5
@@ -535,7 +870,6 @@ def grade_science_meta_table(text: str, expected: dict[str, Any]) -> GradeResult
                 row_hits += 1
     row_acc = row_hits / max(1, len(ref_rows))
 
-    # Contradiction pair recall
     contra_hits = 0
     contra_blob = _normalize_str(json.dumps(pred_contras))
     for pair in ref_contradictions:
@@ -649,7 +983,7 @@ def grade_case(
     if g == "numeric_reconciliation":
         return grade_numeric_reconciliation(response_text, case.expected)
     if g == "science_meta_table":
-        return grade_science_meta_table(response_text, case.expected)
+        return grade_science_meta_table(response_text, case.expected, case.user_prompt)
     if g == "tool_call":
         return grade_tool_call(response_text, tool_calls, case.expected)
     raise ValueError(f"Unknown grader_type: {g}")

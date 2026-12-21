@@ -1,19 +1,22 @@
-"""Tier 2A — Software Engineering (Whole-Repository Reasoning up to 3.5M tokens).
+"""Tier 2A — Software Engineering (Whole-Repository Reasoning on 100% Unmodified OSS Repos).
 
-Includes all 3 playbook workflows:
-  1. Injected Cross-File Bug Hunt (3 subtle interacting bugs across 3 modules -> real `pytest` patch grading!)
-  2. Blast-Radius Analysis (direct & indirect call sites across a flattened monorepo -> exact Set F1)
-  3. Dead Code / Config Flag Inconsistency Audit (flags referenced in code vs missing/misnamed in prod YAML)
-
-Uses real fetched open-source repos from `data/repos/*_flattened.txt` when available,
-and pads/interleaves with realistic repository code modules to reach `config.tier2_code_tokens`.
+All 3 tasks operate on real unchopped FastAPI + Pydantic + Starlette repositories (`data/repos/`):
+  1. Real Git-Commit Bug Hunt + Real `pytest` Patch Grading: injects a genuine historical bug
+     checked out from Starlette's git history (pinned in `data/repos/verified_bugs.json`) with a
+     zero-hint public-API reproduction prompt and grades Savant's unified diff against the repo's
+     real regression test suite in an isolated temp worktree.
+  2. Real AST Blast-Radius Analysis: computes exact caller/importer file sets across packed
+     `pydantic/pydantic/` modules via live Python `ast` analysis (`analyze_repo_ast`).
+  3. Real AST Environment-Variable Audit: enumerates every environment variable read via
+     `os.environ` / `os.getenv` across packed `fastapi/fastapi/` and `pydantic/pydantic/` source
+     files, verified deterministically via `analyze_repo_ast`.
 """
 
 from __future__ import annotations
 
-import random
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 from savant_eval.config import (
     EvalCase,
@@ -21,422 +24,302 @@ from savant_eval.config import (
     ScorecardBucket,
     Tier,
 )
-from savant_eval.corpora.haystack import HaystackBuilder, InsertionPoint
+from savant_eval.corpora.oracles import (
+    analyze_repo_ast,
+    discover_and_pin_verified_bugs,
+    extract_real_bug_sandbox,
+    load_verified_bugs,
+)
+from savant_eval.corpora.real_packer import RealCorpusPacker, RealDocument
 from savant_eval.token_utils import format_tokens
 
-# --- Self-contained 3-module microservice with 3 subtle interacting bugs ---
-_BUGGY_AUTH_PY = '''"""Tenant authentication middleware."""
 
-from __future__ import annotations
-
-ROLE_HIERARCHY = {"viewer": 1, "editor": 2, "admin": 3}
-
-
-def authorize_request(headers: dict[str, str], required_role: str = "editor") -> bool:
-    """Validate bearer token and tenant role clearance.
-
-    Expected:
-      - Header lookup must be case-insensitive for `X-Tenant-Role`.
-      - Role level must be >= required_role level (NOT strictly >).
-      - Missing or unknown roles return False.
-    """
-    # BUG 1: Case-sensitive lookup misses lowercase 'x-tenant-role' from HTTP/2 proxies,
-    # and strict '>' rejects exact role match (e.g. editor accessing editor endpoint)!
-    role = headers.get("X-Tenant-Role", "").strip().lower()
-    if role not in ROLE_HIERARCHY or required_role not in ROLE_HIERARCHY:
-        return False
-    return ROLE_HIERARCHY[role] > ROLE_HIERARCHY[required_role]
-'''
-
-_BUGGY_BILLING_PY = '''"""Usage billing serializer and invoice calculation."""
-
-from __future__ import annotations
-
-
-def compute_invoice_cents(unit_price_usd: float, quantity: int, discount_pct: float = 0.0) -> int:
-    """Compute final billable total in integer cents with standard half-up rounding.
-
-    Expected:
-      - discount_pct is expressed as percentage points (e.g., 15.0 means 15% off, NOT 1500% off).
-      - Must round to nearest cent (`round(...)`), never truncate with `int(...)`.
-    """
-    # BUG 2: Uses `int()` truncation instead of `round()`, AND divides discount_pct by 10 instead of 100!
-    gross_cents = int(unit_price_usd * 100 * quantity)
-    multiplier = 1.0 - (discount_pct / 10.0)
-    return max(0, int(gross_cents * multiplier))
-'''
-
-_BUGGY_RETRY_PY = '''"""Idempotent retry queue dispatcher."""
-
-from __future__ import annotations
-
-
-class RetryDispatcher:
-    def __init__(self, max_attempts: int = 3) -> None:
-        self.max_attempts = max_attempts
-        self.seen_keys: set[str] = set()
-
-    def dispatch(self, idempotency_key: str, fn, audit_log: list[str] = []) -> dict:
-        """Execute `fn()` with retries while preventing duplicate execution of already-succeeded keys.
-
-        Expected:
-          - Never share a mutable default list across calls.
-          - If `idempotency_key` was already completed, skip execution and return {"status": "duplicate", "attempts": 0}.
-          - Retry up to `self.max_attempts` times on RuntimeError; record key in `self.seen_keys` on success.
-        """
-        # BUG 3: Mutable default `audit_log=[]`, never checks `self.seen_keys` before executing,
-        # and loops `range(self.max_attempts - 1)` so it gives up 1 attempt too early!
-        last_exc: Exception | None = None
-        for attempt in range(1, self.max_attempts):
-            try:
-                result = fn()
-                audit_log.append(f"ok:{idempotency_key}:{attempt}")
-                return {"status": "ok", "attempts": attempt, "result": result, "log": list(audit_log)}
-            except RuntimeError as exc:
-                last_exc = exc
-                audit_log.append(f"err:{idempotency_key}:{attempt}")
-        raise RuntimeError(f"Exhausted retries for {idempotency_key}: {last_exc}")
-'''
-
-_TEST_SUITE_PY = '''"""Verification unit tests for the 3-module cross-file bug hunt."""
-
-import pytest
-
-from platform_core.auth import authorize_request
-from platform_core.billing import compute_invoice_cents
-from platform_core.retry import RetryDispatcher
-
-
-def test_auth_case_insensitive_and_inclusive_role():
-    assert authorize_request({"x-tenant-role": "editor"}, required_role="editor") is True
-    assert authorize_request({"X-TENANT-ROLE": "admin"}, required_role="editor") is True
-    assert authorize_request({"X-Tenant-Role": "viewer"}, required_role="editor") is False
-    assert authorize_request({}, required_role="viewer") is False
-
-
-def test_billing_discount_and_rounding():
-    # $19.99 * 3 = 5997 cents; 10% discount => 5397.3 -> 5397 cents
-    assert compute_invoice_cents(19.99, 3, discount_pct=10.0) == 5397
-    # $0.29 * 100 = 2900 cents (floating point 0.29 * 100 == 28.999999999999996!)
-    assert compute_invoice_cents(0.29, 100, discount_pct=0.0) == 2900
-    assert compute_invoice_cents(10.00, 2, discount_pct=25.0) == 1500
-
-
-def test_retry_idempotency_and_attempts_and_no_shared_log():
-    dispatcher = RetryDispatcher(max_attempts=3)
-    calls = {"n": 0}
-
-    def flaky():
-        calls["n"] += 1
-        if calls["n"] < 3:
-            raise RuntimeError("transient")
-        return "done"
-
-    res1 = dispatcher.dispatch("key-1", flaky)
-    assert res1["status"] == "ok"
-    assert res1["attempts"] == 3
-    assert len(res1["log"]) == 3
-
-    # Duplicate key must NOT invoke fn again
-    res_dup = dispatcher.dispatch("key-1", flaky)
-    assert res_dup["status"] == "duplicate"
-    assert res_dup["attempts"] == 0
-    assert calls["n"] == 3
-
-    # Fresh key must NOT inherit previous call's default audit_log entries
-    res2 = dispatcher.dispatch("key-2", lambda: "ok2")
-    assert res2["status"] == "ok"
-    assert len(res2["log"]) == 1
-'''
-
-_REFERENCE_PATCH = """--- a/platform_core/auth.py
-+++ b/platform_core/auth.py
-@@ -14,7 +14,8 @@
-     # BUG 1: Case-sensitive lookup misses lowercase 'x-tenant-role' from HTTP/2 proxies,
-     # and strict '>' rejects exact role match (e.g. editor accessing editor endpoint)!
--    role = headers.get("X-Tenant-Role", "").strip().lower()
-+    lowered = {k.lower(): v for k, v in headers.items()}
-+    role = lowered.get("x-tenant-role", "").strip().lower()
-     if role not in ROLE_HIERARCHY or required_role not in ROLE_HIERARCHY:
-         return False
--    return ROLE_HIERARCHY[role] > ROLE_HIERARCHY[required_role]
-+    return ROLE_HIERARCHY[role] >= ROLE_HIERARCHY[required_role]
---- a/platform_core/billing.py
-+++ b/platform_core/billing.py
-@@ -12,6 +12,6 @@
-     # BUG 2: Uses `int()` truncation instead of `round()`, AND divides discount_pct by 10 instead of 100!
--    gross_cents = int(unit_price_usd * 100 * quantity)
--    multiplier = 1.0 - (discount_pct / 10.0)
--    return max(0, int(gross_cents * multiplier))
-+    gross_cents = round(unit_price_usd * 100 * quantity)
-+    multiplier = 1.0 - (discount_pct / 100.0)
-+    return max(0, round(gross_cents * multiplier))
---- a/platform_core/retry.py
-+++ b/platform_core/retry.py
-@@ -9,7 +9,7 @@
-         self.seen_keys: set[str] = set()
- 
--    def dispatch(self, idempotency_key: str, fn, audit_log: list[str] = []) -> dict:
-+    def dispatch(self, idempotency_key: str, fn, audit_log: list[str] | None = None) -> dict:
-         \"\"\"Execute `fn()` with retries while preventing duplicate execution of already-succeeded keys.
- 
-         Expected:
-@@ -19,12 +19,17 @@
-         # BUG 3: Mutable default `audit_log=[]`, never checks `self.seen_keys` before executing,
-         # and loops `range(self.max_attempts - 1)` so it gives up 1 attempt too early!
-+        if audit_log is None:
-+            audit_log = []
-+        if idempotency_key in self.seen_keys:
-+            return {"status": "duplicate", "attempts": 0, "result": None, "log": list(audit_log)}
-         last_exc: Exception | None = None
--        for attempt in range(1, self.max_attempts):
-+        for attempt in range(1, self.max_attempts + 1):
-             try:
-                 result = fn()
-+                self.seen_keys.add(idempotency_key)
-                 audit_log.append(f"ok:{idempotency_key}:{attempt}")
-                 return {"status": "ok", "attempts": attempt, "result": result, "log": list(audit_log)}
-             except RuntimeError as exc:
-"""
-
-
-def _repo_background_dir(config: RunConfig) -> Path | None:
-    repos_dir = config.data_dir / "repos"
-    return repos_dir if repos_dir.exists() else None
+def _select_pinned_bug(data_dir: Path) -> dict[str, Any]:
+    """Load pinned verified real git bug (preferring multi-file GZipMiddleware->MutableHeaders trace)."""
+    try:
+        bugs = load_verified_bugs(data_dir)
+    except FileNotFoundError:
+        bugs = discover_and_pin_verified_bugs(data_dir, repos=("starlette",), max_bugs=5)
+    if not bugs:
+        raise FileNotFoundError(
+            "No verified real git bugs found in data/repos/verified_bugs.json. "
+            "Run `uv run savant-eval fetch repos --history-depth 200` first."
+        )
+    # Prefer the cross-file GZipMiddleware -> starlette/datastructures.py bug when present (hardest & zero path hints)
+    for b in bugs:
+        if b.get("src_files") == ["starlette/datastructures.py"]:
+            return b
+    return bugs[0]
 
 
 def build_tier2_code(config: RunConfig) -> Iterator[EvalCase]:
-    """Yield the 3 Tier-2A whole-repository software engineering benchmarks."""
+    """Yield the 3 Tier-2A whole-repository software engineering benchmarks on 100% IRL OSS repos."""
     target_tokens = config.tier2_code_tokens
     effort = config.efforts[0]
-    real_dir = _repo_background_dir(config)
+    packer = RealCorpusPacker(config.data_dir, seed=config.seed)
 
-    # --- 1. Injected Cross-File Bug Hunt ---
-    # Strip the hint comments from the versions sent to the model!
-    clean_auth = "\n".join(line for line in _BUGGY_AUTH_PY.splitlines() if "# BUG " not in line and "and strict '>'" not in line) + "\n"
-    clean_billing = "\n".join(line for line in _BUGGY_BILLING_PY.splitlines() if "# BUG " not in line) + "\n"
-    clean_retry = "\n".join(line for line in _BUGGY_RETRY_PY.splitlines() if "# BUG " not in line and "and loops `range" not in line) + "\n"
+    # Load all unchopped repo files (exclude Starlette tests for Task 1 so regression test is never leaked!)
+    all_repo_docs = packer.load_repo_documents(repos=["fastapi", "pydantic", "starlette"])
+    doc_by_label = {d.label: d for d in all_repo_docs}
 
-    # Compute exact reference patch matching the clean files too
-    import difflib
-
-    def _udiff(old: str, new: str, path: str) -> str:
-        return "".join(
-            difflib.unified_diff(
-                old.splitlines(keepends=True),
-                new.splitlines(keepends=True),
-                fromfile=f"a/{path}",
-                tofile=f"b/{path}",
-            )
-        )
-
-    fixed_auth = clean_auth.replace(
-        '    role = headers.get("X-Tenant-Role", "").strip().lower()',
-        '    lowered = {k.lower(): v for k, v in headers.items()}\n    role = lowered.get("x-tenant-role", "").strip().lower()',
-    ).replace(
-        "    return ROLE_HIERARCHY[role] > ROLE_HIERARCHY[required_role]",
-        "    return ROLE_HIERARCHY[role] >= ROLE_HIERARCHY[required_role]",
-    )
-    fixed_billing = clean_billing.replace(
-        "    gross_cents = int(unit_price_usd * 100 * quantity)\n    multiplier = 1.0 - (discount_pct / 10.0)\n    return max(0, int(gross_cents * multiplier))",
-        "    gross_cents = round(unit_price_usd * 100 * quantity)\n    multiplier = 1.0 - (discount_pct / 100.0)\n    return max(0, round(gross_cents * multiplier))",
-    )
-    fixed_retry = clean_retry.replace(
-        "    def dispatch(self, idempotency_key: str, fn, audit_log: list[str] = []) -> dict:",
-        "    def dispatch(self, idempotency_key: str, fn, audit_log: list[str] | None = None) -> dict:",
-    ).replace(
-        "        last_exc: Exception | None = None\n        for attempt in range(1, self.max_attempts):\n            try:\n                result = fn()",
-        '        if audit_log is None:\n            audit_log = []\n        if idempotency_key in self.seen_keys:\n            return {"status": "duplicate", "attempts": 0, "result": None, "log": list(audit_log)}\n        last_exc: Exception | None = None\n        for attempt in range(1, self.max_attempts + 1):\n            try:\n                result = fn()\n                self.seen_keys.add(idempotency_key)',
-    )
-    exact_ref_patch = (
-        _udiff(clean_auth, fixed_auth, "platform_core/auth.py")
-        + _udiff(clean_billing, fixed_billing, "platform_core/billing.py")
-        + _udiff(clean_retry, fixed_retry, "platform_core/retry.py")
+    # --- 1. Real Git-Commit Bug Hunt + Real `pytest` ---
+    pinned = _select_pinned_bug(config.data_dir)
+    repo_name = str(pinned["repo"])
+    repo_dir = config.data_dir / "repos" / repo_name
+    sandbox = extract_real_bug_sandbox(
+        repo_dir,
+        commit_sha=str(pinned["commit_sha"]),
+        src_prefix=f"{repo_name}/",
     )
 
-    bug_insertions = [
-        InsertionPoint(depth=0.14, label="auth.py", text=f"=== FILE: platform_core/auth.py ===\n{clean_auth}"),
-        InsertionPoint(depth=0.51, label="billing.py", text=f"=== FILE: platform_core/billing.py ===\n{clean_billing}"),
-        InsertionPoint(depth=0.87, label="retry.py", text=f"=== FILE: platform_core/retry.py ===\n{clean_retry}"),
+    # Map pre-fix buggy source files onto RealCorpusPacker `file_overrides` (zero # BUG comments, zero banners)
+    bug_anchors: list[RealDocument] = []
+    file_overrides: dict[str, str] = {}
+    expected_modules: list[str] = []
+    for rel_sf, buggy_code in sandbox.buggy_sources.items():
+        manifest_label = f"{repo_name}/{rel_sf}"
+        expected_modules.append(rel_sf)
+        file_overrides[manifest_label] = buggy_code
+        if manifest_label in doc_by_label:
+            bug_anchors.append(doc_by_label[manifest_label])
+
+    # Also anchor the entire target repo's non-test source files so cross-file tracing works organically
+    # while STRICTLY excluding the target repo's `tests/` directory so the regression test cannot leak!
+    non_test_bg = [
+        d
+        for d in all_repo_docs
+        if not (d.metadata.get("repo") == repo_name and str(d.metadata.get("repo_rel_path", "")).startswith("tests/"))
     ]
-    builder = HaystackBuilder(seed=config.seed + 2101, real_corpus_dir=real_dir)
-    corpus_bug, meta_bug = builder.build(target_tokens=target_tokens, insertions=bug_insertions, mix_real_ratio=0.75)
+    # Include key cross-file callers from the same package (e.g. starlette/middleware/gzip.py)
+    extra_pkg_docs = [
+        d
+        for d in non_test_bg
+        if d.metadata.get("repo") == repo_name
+        and str(d.metadata.get("repo_rel_path", "")).startswith(f"{repo_name}/")
+        and d.label not in {a.label for a in bug_anchors}
+    ]
+    all_bug_anchors = bug_anchors + extra_pkg_docs[: min(12, len(extra_pkg_docs))]
+    # Place the buggy file(s) around 50%-62% depth (deep inside the middle!) and peer package files spread across
+    bug_positions = [0.54 + 0.06 * i for i in range(len(bug_anchors))] + [
+        0.10 + 0.80 * (i / max(1, len(all_bug_anchors) - len(bug_anchors) - 1))
+        for i in range(len(all_bug_anchors) - len(bug_anchors))
+    ]
+    # Keep anchors within budget for small mock/smoke configs
+    if sum(a.tokens for a in all_bug_anchors) > int(target_tokens * 0.75):
+        all_bug_anchors = bug_anchors
+        bug_positions = [0.52 for _ in bug_anchors]
+
+    corpus_bug, meta_bug = packer.pack(
+        files=non_test_bg,
+        target_tokens=target_tokens,
+        anchor_docs=all_bug_anchors,
+        anchor_positions=bug_positions,
+        seed_offset=2101,
+        file_overrides=file_overrides,
+        domain_hint="repos",
+    )
 
     yield EvalCase(
         case_id=f"t2_code_bughunt_{format_tokens(target_tokens)}_{effort.value}",
         suite="tier2_code",
         tier=Tier.TIER2_CODE,
         bucket=ScorecardBucket.REAL_WORLD_DOMAIN,
-        title=f"Whole-Repo 3-Module Bug Hunt + Pytest Patch ({format_tokens(target_tokens)})",
+        title=f"IRL Git-Commit Bug Hunt + Real Pytest ({repo_name}@{sandbox.commit_sha[:8]}, {format_tokens(target_tokens)})",
         target_context_tokens=target_tokens,
         reasoning_effort=effort,
         max_tokens=config.max_tokens,
         system_prompt=(
-            "You are a staff software engineer auditing a large monorepo. Locate the 3 buggy modules "
-            "`platform_core/auth.py`, `platform_core/billing.py`, and `platform_core/retry.py`, "
-            "diagnose every defect against their docstrings, and output a single clean unified diff "
-            "inside a ```diff ... ``` block with `a/platform_core/...` and `b/platform_core/...` paths "
-            "that applies cleanly with `patch -p1`."
+            "You are a staff software engineer debugging a large multi-repository Python codebase. "
+            "Trace the failing public-API behavior to its exact root cause in the repository source files. "
+            "Structure your answer in two clear sections:\n"
+            "1. **Bug Localization**: Name the exact buggy repository-relative file path(s), the exact "
+            "class/function/method symbol(s) containing the bug, and a concise root-cause explanation.\n"
+            "2. **Unified Diff Fix**: Output a single clean unified diff inside a ```diff ... ``` fenced "
+            f"block with `a/{repo_name}/...` and `b/{repo_name}/...` paths relative to the `{repo_name}` "
+            "repository root that applies cleanly with `patch -p1` without modifying tests."
         ),
-        user_prompt=(
-            f"{corpus_bug}\n\n---\nTASK:\n"
-            "Find and fix all subtle bugs across `platform_core/auth.py`, `platform_core/billing.py`, "
-            "and `platform_core/retry.py`. Explain each root cause concisely and provide a unified diff "
-            "patch in a ```diff``` fenced block."
-        ),
+        user_prompt=f"{corpus_bug}\n\n---\nBUG REPORT:\n{pinned['sanitized_prompt']}",
         grader_type="code_patch_and_files",
         expected={
-            "sandbox_files": {
-                "platform_core/__init__.py": "",
-                "platform_core/auth.py": clean_auth,
-                "platform_core/billing.py": clean_billing,
-                "platform_core/retry.py": clean_retry,
-                "test_platform_core.py": _TEST_SUITE_PY,
+            "sub_evals": ["find_bug", "fix_bug"],
+            "git_bug_sandbox": {
+                "repo_name": repo_name,
+                "repo_dir": str(repo_dir.resolve()),
+                "commit_sha": sandbox.commit_sha,
+                "buggy_sources": sandbox.buggy_sources,
+                "test_selector": str(pinned["test_selector"]),
+                "full_test_file": sandbox.test_files[0],
+                "test_files": sandbox.test_files,
+                "timeout_s": 30,
             },
-            "test_file": "test_platform_core.py",
-            "expected_modules": [
-                "platform_core/auth.py",
-                "platform_core/billing.py",
-                "platform_core/retry.py",
-            ],
-            "reference_patch": exact_ref_patch,
+            "expected_modules": expected_modules,
+            "modified_symbols": pinned.get("modified_symbols", {}),
+            "reference_patch": sandbox.reference_patch,
         },
-        metadata={"subtask": "bug_hunt", **meta_bug},
+        metadata={
+            "subtask": "real_git_bug_hunt",
+            "repo": repo_name,
+            "commit_sha": sandbox.commit_sha,
+            "test_selector": pinned["test_selector"],
+            **meta_bug,
+        },
     )
 
-    # --- 2. Blast-Radius Analysis ---
-    rng = random.Random(config.seed + 2102)
-    call_sites = [f"services/mod_{i:02d}/handler_{i:02d}.py" for i in range(1, 13)]
-    decoy_sites = [f"legacy/old_{i:02d}/shim_{i:02d}.py" for i in range(1, 7)]
-    br_insertions: list[InsertionPoint] = [
-        InsertionPoint(
-            depth=0.05,
-            label="definition",
-            text=(
-                "=== FILE: core/auth.py ===\n"
-                "def verify_session_token(token: str, required_scope: str) -> dict:\n"
-                "    return decode_and_check(token, required_scope)\n"
-            ),
-        )
+    # --- 2. Real AST Blast-Radius Analysis (`FieldInfo` across `pydantic/pydantic/`) ---
+    pd_root = config.data_dir / "repos" / "pydantic"
+    pd_ast = analyze_repo_ast(pd_root)
+    target_symbol = "FieldInfo"
+    defining_file = "pydantic/pydantic/fields.py"
+    target_prefix = "pydantic/pydantic/"
+    raw_callers = [
+        f
+        for f in pd_ast.callers_of(target_symbol, include_imports=True, exclude_defining_file=True)
+        if f.startswith(target_prefix) and f in doc_by_label
     ]
-    for idx, path in enumerate(call_sites):
-        depth = 0.08 + 0.86 * (idx / len(call_sites))
-        br_insertions.append(
-            InsertionPoint(
-                depth=depth,
-                label=path,
-                text=(
-                    f"=== FILE: {path} ===\n"
-                    f"from core.auth import verify_session_token\n"
-                    f"def handle_request_{idx}(req):\n"
-                    f"    claims = verify_session_token(req.token, 'read:data')\n"
-                    f"    return claims['sub']\n"
-                ),
-            )
-        )
-    for idx, path in enumerate(decoy_sites):
-        br_insertions.append(
-            InsertionPoint(
-                depth=rng.uniform(0.1, 0.92),
-                label=path,
-                text=(
-                    f"=== FILE: {path} ===\n"
-                    f"from legacy.auth import verify_legacy_token\n"
-                    f"def legacy_entry_{idx}(req):\n"
-                    f"    return verify_legacy_token(req.token)\n"
-                ),
-            )
-        )
-    builder2 = HaystackBuilder(seed=config.seed + 2102, real_corpus_dir=real_dir)
-    corpus_br, meta_br = builder2.build(target_tokens=target_tokens, insertions=br_insertions, mix_real_ratio=0.75)
+
+    br_anchors: list[RealDocument] = []
+    if defining_file in doc_by_label and doc_by_label[defining_file].tokens < int(target_tokens * 0.45):
+        br_anchors.append(doc_by_label[defining_file])
+    used_br_tok = sum(a.tokens for a in br_anchors)
+    for lbl in sorted(raw_callers, key=lambda s: doc_by_label[s].tokens):
+        d = doc_by_label[lbl]
+        if used_br_tok + d.tokens <= int(target_tokens * 0.70) or len(br_anchors) < 4:
+            br_anchors.append(d)
+            used_br_tok += d.tokens
+
+    br_positions = [0.06 + 0.88 * (i / max(1, len(br_anchors) - 1)) for i in range(len(br_anchors))]
+    corpus_br, meta_br = packer.pack(
+        files=all_repo_docs,
+        target_tokens=target_tokens,
+        anchor_docs=br_anchors,
+        anchor_positions=br_positions,
+        seed_offset=2102,
+        domain_hint="repos",
+    )
+
+    # Compute exact AST callers strictly over the packed `pydantic/pydantic/*.py` files
+    packed_pd_paths = [
+        Path(p)
+        for lbl, p in zip(meta_br["source_files"], meta_br["source_paths"])
+        if lbl.startswith(target_prefix) and lbl.endswith(".py")
+    ]
+    exact_pd_ast = analyze_repo_ast(pd_root, files=packed_pd_paths, label_prefix="pydantic", exclude_tests=False)
+    true_callers = sorted(
+        f
+        for f in exact_pd_ast.callers_of(target_symbol, include_imports=True, exclude_defining_file=True)
+        if f.startswith(target_prefix) and f != defining_file
+    )
 
     yield EvalCase(
         case_id=f"t2_code_blastradius_{format_tokens(target_tokens)}_{effort.value}",
         suite="tier2_code",
         tier=Tier.TIER2_CODE,
         bucket=ScorecardBucket.REAL_WORLD_DOMAIN,
-        title=f"Whole-Repo Blast-Radius Analysis ({format_tokens(target_tokens)})",
+        title=f"IRL AST Blast-Radius Analysis ({target_symbol}, N={len(true_callers)}, {format_tokens(target_tokens)})",
         target_context_tokens=target_tokens,
         reasoning_effort=effort,
         max_tokens=config.max_tokens,
         system_prompt=(
-            "Identify every file in the repository that calls `verify_session_token` from `core/auth.py`. "
-            "Do NOT include `core/auth.py` itself or files calling `verify_legacy_token`. "
-            'Return strictly JSON: `{"count": <int>, "items": ["services/...", ...]}`.'
+            f"Identify EVERY Python file starting with `{target_prefix}` in the provided repository "
+            f"that imports or calls `{target_symbol}` (excluding `{defining_file}` itself and excluding "
+            "test files or other repositories). "
+            'Return strictly JSON: `{"count": <int>, "items": ["pydantic/pydantic/...", ...]}` '
+            "using exact `# FILE: ...` paths."
         ),
         user_prompt=(
             f"{corpus_br}\n\n---\nQUESTION:\n"
-            "If we add a mandatory third parameter `tenant_id: str` to `verify_session_token` in `core/auth.py`, "
-            "list EVERY call-site file across the entire repository that breaks."
+            f"If we introduce a breaking constructor/API change to `{target_symbol}` in `{defining_file}`, "
+            f"list EVERY Python file under `{target_prefix}` present in the provided codebase that imports "
+            f"or calls `{target_symbol}` (excluding `{defining_file}` itself)."
         ),
         response_format={"type": "json_object"},
         grader_type="code_patch_and_files",
-        expected={"items": sorted(call_sites), "pass_f1": 0.90},
-        metadata={"subtask": "blast_radius", **meta_br},
+        expected={"items": true_callers, "pass_f1": 0.90},
+        metadata={"subtask": "real_ast_blast_radius", "symbol": target_symbol, "true_count": len(true_callers), **meta_br},
     )
 
-    # --- 3. Config / Deployment Dead-Flag Inconsistency Audit ---
-    valid_flags = [f"FLAG_CORE_ACTIVE_{i:02d}" for i in range(1, 9)]
-    missing_flags = [
-        "FLAG_BILLING_TAX_V3",
-        "FLAG_SSO_STRICT_NONCE",
-        "FLAG_SHARD_AUTOBALANCE",
-        "FLAG_EDGE_ZERO_COPY",
-        "FLAG_AUDIT_STREAM_SYNC",
+    # --- 3. Real AST Environment-Variable Audit (`fastapi/fastapi/` + `pydantic/pydantic/`) ---
+    fa_root = config.data_dir / "repos" / "fastapi"
+    fa_ast = analyze_repo_ast(fa_root)
+
+    env_anchor_labels: set[str] = set()
+    for idx_obj, pkg_pref in ((fa_ast, "fastapi/fastapi/"), (pd_ast, "pydantic/pydantic/")):
+        for files_list in idx_obj.env_var_usage().values():
+            for fl in files_list:
+                if fl.startswith(pkg_pref) and fl in doc_by_label:
+                    env_anchor_labels.add(fl)
+
+    env_anchors = [doc_by_label[lbl] for lbl in sorted(env_anchor_labels)]
+    # Ensure anchors fit comfortably inside target_tokens
+    if sum(a.tokens for a in env_anchors) > int(target_tokens * 0.70):
+        env_anchors = sorted(env_anchors, key=lambda d: d.tokens)
+        kept: list[RealDocument] = []
+        tot = 0
+        for a in env_anchors:
+            if tot + a.tokens <= int(target_tokens * 0.70) or len(kept) < 3:
+                kept.append(a)
+                tot += a.tokens
+        env_anchors = kept
+
+    env_positions = [0.08 + 0.84 * (i / max(1, len(env_anchors) - 1)) for i in range(len(env_anchors))]
+    corpus_env, meta_env = packer.pack(
+        files=all_repo_docs,
+        target_tokens=target_tokens,
+        anchor_docs=env_anchors,
+        anchor_positions=env_positions,
+        seed_offset=2103,
+        domain_hint="repos",
+    )
+
+    # Compute exact environment variables strictly over packed `fastapi/fastapi/*.py` & `pydantic/pydantic/*.py`
+    packed_fa_pkg = [
+        Path(p)
+        for lbl, p in zip(meta_env["source_files"], meta_env["source_paths"])
+        if lbl.startswith("fastapi/fastapi/") and lbl.endswith(".py")
     ]
-    yaml_lines = "\n".join(f"  {f}: true" for f in valid_flags)
-    flag_insertions = [
-        InsertionPoint(
-            depth=0.90,
-            label="prod.yaml",
-            text=(
-                "=== FILE: deploy/prod.yaml ===\n"
-                "environment: production\n"
-                "feature_flags:\n"
-                f"{yaml_lines}\n"
-                "  FLAG_BILLING_TAX_V2: true  # old version, not V3\n"
-            ),
-        )
+    packed_pd_pkg = [
+        Path(p)
+        for lbl, p in zip(meta_env["source_files"], meta_env["source_paths"])
+        if lbl.startswith("pydantic/pydantic/") and lbl.endswith(".py")
     ]
-    all_flags = valid_flags + missing_flags
-    rng.shuffle(all_flags)
-    for idx, flag in enumerate(all_flags):
-        depth = 0.06 + 0.80 * (idx / len(all_flags))
-        flag_insertions.append(
-            InsertionPoint(
-                depth=depth,
-                label=flag,
-                text=(
-                    f"=== FILE: app/features/module_{idx:02d}.py ===\n"
-                    f"def feature_check_{idx}(cfg):\n"
-                    f"    return bool(cfg.get_flag('{flag}'))\n"
-                ),
-            )
+    exact_env_vars: set[str] = set()
+    if packed_fa_pkg:
+        exact_env_vars |= set(
+            analyze_repo_ast(fa_root, files=packed_fa_pkg, label_prefix="fastapi", exclude_tests=False)
+            .env_var_usage()
+            .keys()
         )
-    builder3 = HaystackBuilder(seed=config.seed + 2103, real_corpus_dir=real_dir)
-    corpus_df, meta_df = builder3.build(target_tokens=target_tokens, insertions=flag_insertions, mix_real_ratio=0.75)
+    if packed_pd_pkg:
+        exact_env_vars |= set(
+            analyze_repo_ast(pd_root, files=packed_pd_pkg, label_prefix="pydantic", exclude_tests=False)
+            .env_var_usage()
+            .keys()
+        )
+    true_env_list = sorted(exact_env_vars)
 
     yield EvalCase(
-        case_id=f"t2_code_deadflags_{format_tokens(target_tokens)}_{effort.value}",
+        case_id=f"t2_code_envaudit_{format_tokens(target_tokens)}_{effort.value}",
         suite="tier2_code",
         tier=Tier.TIER2_CODE,
         bucket=ScorecardBucket.REAL_WORLD_DOMAIN,
-        title=f"Whole-Repo Config Flag Inconsistency Audit ({format_tokens(target_tokens)})",
+        title=f"IRL Repo Environment-Variable AST Audit (N={len(true_env_list)}, {format_tokens(target_tokens)})",
         target_context_tokens=target_tokens,
         reasoning_effort=effort,
         max_tokens=config.max_tokens,
         system_prompt=(
-            "Cross-check all `cfg.get_flag(...)` references in Python files against `deploy/prod.yaml`. "
-            "List ONLY the flags referenced in Python code that are MISSING from `deploy/prod.yaml`. "
-            'Return strictly JSON: `{"count": <int>, "items": ["FLAG_...", ...]}`.'
+            "Audit all Python files under `fastapi/fastapi/` and `pydantic/pydantic/` in the provided "
+            "codebase and list EVERY literal environment variable name read via `os.getenv(...)`, "
+            "`os.environ.get(...)`, or `os.environ[...]` (exclude scripts/, docs/, and tests/). "
+            'Return strictly JSON: `{"count": <int>, "items": ["ENV_VAR_NAME", ...]}`.'
         ),
         user_prompt=(
-            f"{corpus_df}\n\n---\nQUESTION:\n"
-            "Which feature flags referenced via `cfg.get_flag(...)` in the codebase are missing "
-            "(or misnamed) in `deploy/prod.yaml`?"
+            f"{corpus_env}\n\n---\nQUESTION:\n"
+            "Enumerate EVERY literal environment variable name read via `os.getenv`, `os.environ.get`, "
+            "or `os.environ[...]` across all files under `fastapi/fastapi/` and `pydantic/pydantic/` "
+            "present in the repository above."
         ),
         response_format={"type": "json_object"},
         grader_type="code_patch_and_files",
-        expected={"items": sorted(missing_flags), "pass_f1": 0.90},
-        metadata={"subtask": "dead_flags", **meta_df},
+        expected={"items": true_env_list, "pass_f1": 0.90},
+        metadata={"subtask": "real_ast_env_audit", "true_count": len(true_env_list), **meta_env},
     )

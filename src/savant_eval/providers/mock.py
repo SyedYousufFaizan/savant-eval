@@ -121,19 +121,25 @@ class MockProvider(BaseProvider):
                 else:
                     # Simulate ~10% hallucination on near-miss traps
                     if q.get("near_miss") and self._rng.random() < 0.12:
-                        answers[qid] = "The specification indicates v2.4 uses default limit 500."
+                        answers[qid] = "Reported annual revenue was approximately 416,161."
                     else:
                         answers[qid] = "NOT_IN_CONTEXT"
             text = json.dumps({"answers": answers}, indent=2)
 
         elif gtype == "code_patch_and_files":
             if "reference_patch" in exp:
+                mods = ", ".join(exp.get("expected_modules", []))
+                syms_map = exp.get("modified_symbols", {})
+                syms_flat = ", ".join(s for sl in syms_map.values() for s in sl)
                 text = (
-                    "Root causes identified across auth, billing, and retry modules.\n\n"
+                    f"### 1. Bug Localization\n"
+                    f"Root cause located in `{mods}` (symbols: `{syms_flat}`).\n\n"
+                    f"### 2. Unified Diff Fix\n"
                     f"```diff\n{exp['reference_patch']}\n```"
                 )
             else:
-                text = json.dumps({"items": exp.get("items", [])}, indent=2)
+                items = exp.get("items", [])
+                text = json.dumps({"count": len(items), "items": items}, indent=2)
 
         elif gtype == "legal_obligation_matrix":
             text = json.dumps({"contracts": exp.get("reference_contracts", [])}, indent=2)
@@ -142,12 +148,17 @@ class MockProvider(BaseProvider):
             payload = {
                 "value": exp.get("expected_value"),
                 "citations": exp.get("required_citations", []),
-                "explanation": "Reconciled from FY filings and footnote disclosures.",
+                "explanation": "Reconciled from audited SEC Form 10-K filings.",
             }
             text = json.dumps(payload, indent=2)
 
         elif gtype == "science_meta_table":
-            rows = list(exp.get("reference_rows", []))
+            rows = []
+            for r in exp.get("reference_rows", []):
+                row_copy = dict(r)
+                if exp.get("mode") == "real_arxiv" and "verbatim_quote" not in row_copy:
+                    row_copy["verbatim_quote"] = row_copy.get("limitation_quote", "")
+                rows.append(row_copy)
             text = json.dumps(
                 {
                     "papers": rows,

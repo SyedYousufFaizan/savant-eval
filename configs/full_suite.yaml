@@ -1,4 +1,5 @@
-# Complete 3-Tier Savant 1.4 4M Evaluation Suite + 100-Point Scorecard
+# Complete 3-Tier 100% IRL Savant 1.4 4M Evaluation Suite + 100-Point Scorecard
+# Requires downloaded IRL data in data/ (`uv run savant-eval download all`).
 name: savant-1.4-full-4m-suite
 provider: subq
 model: subq-savant-1.4
@@ -21,8 +22,6 @@ tier1_depths:
   - 0.50
   - 0.75
   - 0.95
-tier1_aggregation_count: 30
-tier1_override_steps: 7
 tier1_abstention_questions: 10
 
 suites:
@@ -41,8 +40,8 @@ suites:
   - tier3_effort_sweep
   - tier3_ceiling
 
-tier2_code_tokens: 1500000
-tier2_legal_tokens: 2000000
+tier2_code_tokens: 2000000
+tier2_legal_tokens: 1500000
 tier2_finance_tokens: 2000000
 tier2_science_tokens: 1500000
 tier2_multimodal_tokens: 1500000

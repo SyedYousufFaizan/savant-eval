@@ -1,4 +1,5 @@
-# Full 32K -> 3.9M Context Ladder for Tier 1 Sparse-Attention Stress Tests + Tier 3 Systems
+# Full 32K -> 3.9M IRL Context Ladder for Tier 1 SSA Stress Tests + Tier 3 Systems
+# Requires downloaded IRL data in data/ (`uv run savant-eval download all`).
 name: savant-1.4-4m-ladder
 provider: subq
 model: subq-savant-1.4
@@ -21,8 +22,6 @@ tier1_depths:
   - 0.50
   - 0.75
   - 0.95
-tier1_aggregation_count: 30
-tier1_override_steps: 7
 tier1_abstention_questions: 10
 
 suites:

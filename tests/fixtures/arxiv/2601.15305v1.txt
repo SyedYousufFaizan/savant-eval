@@ -1,0 +1,42 @@
+=== ARXIV PAPER: 2601.15305v1 | 2026-01-12 | Gated Sparse Attention: Combining Computational Efficiency with Training Stability for Long-Context Language Models ===
+Gated Sparse Attention: Combining Computational Efficiency
+with Training Stability for Long-Context Language Models
+Alfred Shen
+alfreshe@amazon.com
+Aaron Shen
+aaron.shen@berkeley.edu
+Abstract
+The computational burden of attention in long-context language models has motivated
+two largely independent lines of work: sparse attention mechanisms that reduce complexity
+by attending to selected tokens, and gated attention variants that improve training sta-
+bility while mitigating the attention sink phenomenon. We observe that these approaches
+address complementary weaknesses and propose Gated Sparse Attention (GSA), an archi-
+tecture that realizes the benefits of both. GSA incorporates a gated lightning indexer with
+sigmoid activations that produce bounded, interpretable selection scores, an adaptive spar-
+sity controller that modulates the number of attended tokens based on local uncertainty,
+and dual gating at the value and output stages. We establish theoretical foundations for
+the approach, including complexity analysis, expressiveness results, and convergence guar-
+antees. In experiments with 1.7B parameter models trained on 400B tokens, GSA matches
+the efficiency of sparse-only baselines (12–16× speedup at 128K context) while achieving
+the quality gains associated with gated attention: perplexity improves from 6.03 to 5.70,
+RULER scores at 128K context nearly double, and attention to the first token—a proxy for
+attention sinks—drops from 47% to under 4%. Training stability improves markedly, with
+loss spikes reduced by 98%.
+Keywords: attention mechanism, sparse attention, gating, long-context, language models, ef-
+ficiency
+Code is available at https://github.com/alfredcs/Gated-Sparse-Attention.
+1 Introduction
+Attention mechanisms lie at the heart of modern language models [Vaswani et al., 2017], enabling
+the dynamic aggregation of contextual information that underlies capabilities from in-context
+learning to long-document reasoning [Brown et al., 2020, OpenAI, 2023, Anthropic, 2024]. Yet
+standard attention carries well-known liabilities. Its O(L2d) cost in sequence length L and
+model dimension d renders long-context inference expensive, and at training time, unbounded
+activations can trigger loss spikes that destabilize optimization [Chowdhery et al., 2022]. A
+subtler issue, documented by Xiao et al. [2024], is the attention sink phenomenon: models learn
+to park excess probability mass on early tokens—often over 40% on the first position alone—
+wasting capacity on semantically vacuous anchors.
+Two recent lines of work offer partial remedies. DeepSeek-V3.2 [DeepSeek-AI, 2025] introduced
+a sparse attention scheme built around a lightweight “lightning indexer” that scores all tokens
+cheaply, thenrestrictsfullattentiontothetop-k candidates. Thisreducesthedominantattention
+1
+arXiv:2601.153

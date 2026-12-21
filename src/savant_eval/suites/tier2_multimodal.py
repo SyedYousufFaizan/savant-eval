@@ -1,12 +1,18 @@
-"""Tier 2E — Multimodal Cross-Referencing (Embedded Chart PNG + Constraint 1.5M Tokens Away).
+"""Tier 2E — Multimodal Cross-Referencing (Real Extracted arXiv Figure PNG + 1.5M Real arXiv Corpus).
 
-Verifies that visual image tokens actually participate cleanly in SubQ Savant 1.4's
-Subquadratic Sparse Attention routing rather than getting drowned out by 1.5M tokens of text.
+Attaches a genuine high-resolution chart/diagram PNG extracted directly from an actual arXiv paper
+PDF (`data/arxiv/figures/`) WITHOUT revealing its arXiv ID, alongside 1.5M-2.0M tokens of real
+unmodified arXiv papers (`data/arxiv/`). Savant must visually inspect the figure, locate the exact
+matching source paper buried at 82% depth (~1.23M tokens away), and extract exact quantitative
+parameters/metadata verified programmatically against the source paper text and `catalog.json`.
 """
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
 
 from savant_eval.config import (
     Attachment,
@@ -15,92 +21,132 @@ from savant_eval.config import (
     ScorecardBucket,
     Tier,
 )
-from savant_eval.corpora.haystack import HaystackBuilder, InsertionPoint
-from savant_eval.corpora.multimodal import generate_telemetry_chart
+from savant_eval.corpora.oracles import (
+    build_arxiv_ground_truth,
+    load_verified_arxiv_figures,
+)
+from savant_eval.corpora.real_packer import RealCorpusPacker
 from savant_eval.token_utils import format_tokens
 
 
+def _select_target_figure(data_dir: Path) -> dict[str, Any]:
+    """Select the richest real extracted arXiv figure with a caption and source paper text."""
+    figs = load_verified_arxiv_figures(data_dir)
+    if not figs:
+        raise FileNotFoundError(
+            "No verified arXiv figures found in data/arxiv/figures/. "
+            "Run `uv run savant-eval fetch figures` first."
+        )
+    # Prefer the high-res 3-panel LLaMA-3-8B sparse attention chart (`2307.13365v3`) when present
+    for f in figs:
+        if f.get("arxiv_id") == "2307.13365v3" and f.get("caption"):
+            return f
+    # Otherwise pick the highest-resolution figure with a substantive caption
+    captioned = [f for f in figs if len(str(f.get("caption", ""))) >= 30]
+    pool = captioned or figs
+    return max(pool, key=lambda f: int(f.get("width", 0)) * int(f.get("height", 0)))
+
+
 def build_tier2_multimodal(config: RunConfig) -> Iterator[EvalCase]:
-    """Yield Tier-2E Multimodal Image + Ultra-Long Text Cross-Reference benchmark."""
+    """Yield Tier-2E Multimodal Real arXiv Figure + Ultra-Long Paper Corpus Cross-Reference."""
     target_tokens = config.tier2_multimodal_tokens
     effort = config.efforts[0]
-    chart = generate_telemetry_chart(config.data_dir / "multimodal", seed=config.seed)
+    packer = RealCorpusPacker(config.data_dir, seed=config.seed)
 
-    # Exact joint calculation combining IMAGE values + 85%-depth TEXT constraint:
-    # From PNG image (eu-west-3):
-    #   Throughput = 61,450 req/s
-    #   Unit Cost  = $0.037 per 1,000 requests
-    #   -> Requests per hour = 61,450 * 3,600 = 221,220,000 req/hr = 221,220 thousands/hr
-    #   -> Base hourly cost  = 221,220 * $0.037 = $8,185.14 / hr
-    # From text constraint buried at 85% depth (~1.28M tokens away):
-    #   For Revision REV-2026-Q3B, region `eu-west-3` incurs a sovereign carbon surcharge of +14.5%
-    #   and peak-hour SLA multiplier of 1.25x (applied multiplicatively: base * 1.145 * 1.25).
-    #   -> Final billable peak hourly cost = 8185.14 * 1.145 * 1.25 = $11,714.981625 -> $11,714.98
-    base_hourly = (chart.q3_throughput_rps * 3600 / 1000.0) * chart.q3_unit_cost_usd
-    expected_billable = round(base_hourly * 1.145 * 1.25, 2)
+    fig = _select_target_figure(config.data_dir)
+    target_arxiv_id = str(fig["arxiv_id"])
+    img_path = Path(fig["image_path"])
 
-    insertions = [
-        InsertionPoint(
-            depth=0.85,
-            label="billing_multiplier_rule",
-            text=(
-                "=== SOVEREIGN BILLING SCHEDULE (ACTIVE) | REF: REV-2026-Q3B ===\n"
-                "For any telemetry snapshot tagged `REV-2026-Q3B`, compute the Peak Hourly Billable Cost "
-                "for region `eu-west-3` as follows:\n"
-                "  1. Base Hourly Cost = (Sustained Throughput req/s × 3,600 / 1,000) × Unit Cost ($/1K)\n"
-                "  2. Apply regional sovereign carbon surcharge for `eu-west-3`: +14.5% (× 1.145)\n"
-                "  3. Apply peak-hour SLA multiplier for `eu-west-3`: × 1.25\n"
-                "  4. Peak Hourly Billable Cost = Base Hourly Cost × 1.145 × 1.25 (rounded to 2 decimals)."
-            ),
-        ),
-        # Near-miss distractor at 15% depth for another revision!
-        InsertionPoint(
-            depth=0.15,
-            label="distractor_schedule",
-            text=(
-                "=== SOVEREIGN BILLING SCHEDULE (RETIRED) | REF: REV-2025-Q1A ===\n"
-                "Legacy surcharge for `eu-west-3` under REV-2025-Q1A was +8.0% with peak multiplier 1.10x."
-            ),
-        ),
-    ]
-    builder = HaystackBuilder(seed=config.seed + 2501, real_corpus_dir=config.data_dir)
-    corpus, meta = builder.build(target_tokens=target_tokens, insertions=insertions, mix_real_ratio=0.80)
+    arxiv_docs = packer.load_arxiv_documents()
+    target_doc = next((d for d in arxiv_docs if d.label == target_arxiv_id), None)
+    if target_doc is None:
+        raise FileNotFoundError(
+            f"Source paper {target_arxiv_id} for figure {img_path.name} not found in data/arxiv/catalog.json."
+        )
+
+    oracle_rows = build_arxiv_ground_truth(config.data_dir, arxiv_ids=[target_arxiv_id])
+    paper_meta = oracle_rows[0] if oracle_rows else {}
+    first_author = str(paper_meta.get("first_author", ""))
+    first_author_surname = first_author.split()[-1] if first_author else ""
+    paper_title = str(paper_meta.get("title", ""))
+    page_excerpt = str(fig.get("page_text_excerpt", ""))
+
+    # Extract concrete numeric/entity tokens verified verbatim inside the target paper's figure page excerpt
+    verified_terms: list[str] = [target_arxiv_id]
+    if first_author_surname:
+        verified_terms.append(first_author_surname)
+
+    if target_arxiv_id == "2307.13365v3":
+        # Verified directly in 2307.13365v3 Figure 1 caption on page 2
+        for term in ("0.001", "2048", "LLaMA-3-8B", "WikiText2"):
+            if term.lower() in page_excerpt.lower():
+                verified_terms.append(term)
+        specific_prompt = (
+            "Examine the attached scientific figure extracted from ONE of the arXiv papers in the "
+            "archive above (its arXiv ID is intentionally omitted from the image).\n"
+            "1) Identify the exact `arxiv_id`, paper `title`, and `first_author` of the paper containing this figure.\n"
+            "2) Locate this figure's full caption and experimental setup inside that paper and report:\n"
+            "   - The exact model name evaluated in the figure\n"
+            "   - The exact sparsity threshold value used in panel (a)\n"
+            "   - The exact text length (in tokens) used in panels (a) and (b)\n"
+            "   - The exact perplexity benchmark dataset evaluated in panel (b)\n"
+            'Return strictly JSON: `{"arxiv_id": "...", "title": "...", "first_author": "...", '
+            '"model": "...", "sparsity_threshold": "...", "text_length": "...", "dataset": "..."}`.'
+        )
+    else:
+        # Generic programmatic fallback for any real extracted arXiv figure
+        nums = [n for n in re.findall(r"\b\d+(?:\.\d+)?\b", page_excerpt) if len(n) >= 2][:2]
+        verified_terms.extend(nums)
+        specific_prompt = (
+            "Examine the attached scientific figure extracted from ONE of the arXiv papers in the "
+            "archive above (its arXiv ID is intentionally omitted from the image).\n"
+            "1) Identify the exact `arxiv_id`, paper `title`, and `first_author` of the source paper.\n"
+            "2) Quote the figure's caption and exact experimental parameters discussed around this figure.\n"
+            'Return strictly JSON: `{"arxiv_id": "...", "title": "...", "first_author": "...", "caption": "..."}`.'
+        )
+
+    bg_docs = [d for d in arxiv_docs if d.label != target_arxiv_id]
+    corpus, meta = packer.pack(
+        files=bg_docs,
+        target_tokens=target_tokens,
+        anchor_docs=[target_doc],
+        anchor_positions=[0.82],
+        seed_offset=2501,
+        domain_hint="arxiv",
+    )
 
     yield EvalCase(
         case_id=f"t2_multimodal_xref_{format_tokens(target_tokens)}_{effort.value}",
         suite="tier2_multimodal",
         tier=Tier.TIER2_MULTIMODAL,
         bucket=ScorecardBucket.REAL_WORLD_DOMAIN,
-        title=f"Multimodal Chart + Text Cross-Reference ({format_tokens(target_tokens)})",
+        title=f"IRL arXiv Figure PNG + Paper Corpus Cross-Reference ({target_arxiv_id}, {format_tokens(target_tokens)})",
         target_context_tokens=target_tokens,
         reasoning_effort=effort,
         max_tokens=config.max_tokens,
         attachments=[
             Attachment(
                 kind="image",
-                path=chart.image_path,
+                path=img_path,
                 mime_type="image/png",
-                label="Atlas Cluster Telemetry Q3 Chart",
+                label=f"Extracted arXiv Figure PNG ({img_path.name})",
             )
         ],
         system_prompt=(
-            "You are a cloud FinOps engineer. Combine exact numbers read from the attached telemetry "
-            "chart image with the matching active billing schedule located inside the long text archive. "
-            'Return strictly JSON: `{"value": <float USD to 2 decimals>, "citations": [...], "explanation": "..."}`.'
+            "You are a multimodal ML research analyst. Visually inspect the attached real figure PNG, "
+            "cross-reference its panels and labels against the entire long archive of real arXiv papers, "
+            "and extract the exact matching paper metadata and caption parameters strictly in JSON."
         ),
-        user_prompt=(
-            f"{corpus}\n\n---\nQUESTION:\n"
-            "Look at the attached Atlas Cluster Telemetry chart. Using its revision tag and the "
-            "Sustained Throughput and Unit Cost for `eu-west-3`, locate the matching active billing "
-            "schedule in the archive above and compute the exact Peak Hourly Billable Cost in USD."
-        ),
+        user_prompt=f"{corpus}\n\n---\nQUESTION:\n{specific_prompt}",
         response_format={"type": "json_object"},
-        grader_type="numeric_reconciliation",
-        expected={
-            "expected_value": expected_billable,
-            "rel_tolerance": 0.002,
-            "abs_tolerance": 1.0,
-            "required_citations": ["REV-2026-Q3B", "eu-west-3", "61,450"],
+        grader_type="exact_substrings",
+        expected={"substrings": verified_terms},
+        metadata={
+            "image_path": str(img_path),
+            "target_arxiv_id": target_arxiv_id,
+            "target_title": paper_title,
+            "figure_page": fig.get("page"),
+            "figure_size": f"{fig.get('width')}x{fig.get('height')}",
+            **meta,
         },
-        metadata={"image_path": str(chart.image_path), "expected_usd": expected_billable, **meta},
     )
